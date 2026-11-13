@@ -83,6 +83,9 @@ python3 -m memory_tool mem snapshot --json [--cwd <abs>] [--branch main] \
 | 只有 `summary`（今天全部情形） | `- [id] 摘要`，标题带 `expand` 提示 |
 | 某个条目带了 `content`（前向兼容） | `- 正文`，该段标题才切成 full 版 |
 
+`user` 轨**不设 full 路径**（决策）：与 memory/key 同款——上游正文永不返回，所以一律
+摘要 + `[id]` expand 手柄。
+
 铁律：**标题必须描述下面真有什么**。若标题说「所有项目、会话都必须遵循」（evolve 的
 full 标题）而下面只有一行摘要，模型会以为正文已在上下文里，**永远不会 expand** ——
 正文就静默丢了。测试里有一条不变量专门咬这件事（任何记忆段标题要么带 `expand`
@@ -105,7 +108,7 @@ full 标题）而下面只有一行摘要，模型会以为正文已在上下文
 | --- | --- | --- |
 | 1 | `## 你的会话 ID（…）` + `- 你的会话 ID：xxx` | 装配上下文里有 session id |
 | 2 | `## 长期记忆（摘要模式：用 memory action=expand+target=memory+id 加载某条全文）` | `memory` 轨有条目 |
-| 3 | `## 用户档案（摘要模式：… target=user …）` | `user` 轨有条目 |
+| 3 | `## 用户档案（摘要模式：… target=user …）` + `- [id] 摘要` | `user` 轨有条目 |
 | 4 | `## 本项目关键记忆（…当前分支：main…）` | `key` 轨有条目 **且有会话 cwd** |
 | 5 | `## 记忆（…）` + 读取提示 + 分支行 + 收尾两步 + 无时间戳 | **永远输出**（fail-open 的另一半） |
 | 6 | 审查占位行 | `reviewReminder:true`（默认 false，P2 只留开关） |
@@ -126,7 +129,7 @@ full 标题）而下面只有一行摘要，模型会以为正文已在上下文
 | `snapshotCommand` | `python3 -m memory_tool mem snapshot --json` | 数据源；插件自动追加 `--cwd/--max-entries/--max-chars`（`--json` 去重） |
 | `losMemoryRepo` | `~/syncfolder/project/los-memory` | 命令的 cwd（`python3 -m memory_tool` 必须在仓内跑） |
 | `maxEntries` | `400` | 每轨条目上限 |
-| `maxChars` | `60000` | 整段正文上限（含纪律段） |
+| `maxChars` | `90000` | 整段正文上限（含纪律段）；**按现网尺度校准**：现网末行 77,526 字符 + ~16% 余量，接线时无需再覆盖 |
 | `timeoutMs` | `3000` | 子进程超时 |
 | `injectKeyTrack` | `true` | 关掉 = 不渲 KEY 轨（属配置选择，不算降级） |
 | `reviewReminder` | `false` | P2 只留开关，见段 6 |
@@ -194,9 +197,12 @@ modes   memory=summary  user=full  key=summary   branch=main  review=false
 
 **体积**：fixture 尺度（3/2/3 条）渲染 **1,065 字符**；真命令 temp DB 尺度（1/1/1 条）
 **779 字符**。两者都不可与现网 77,526 字符比大小——现网等量级要等 P3 把 evolve 数据
-导入 `service.sqlite3` 后实测。可以先给一条算术：现网 77,526 ÷ 默认 `maxChars` 60,000
-= **77.4%**，即默认上限在现货尺度**会咬人**。接线时要么把 `maxChars` 抬到 ≥90,000，
-要么接受尾部截断（截断只丢整条，并记 `truncated`）。
+导入 `service.sqlite3` 后实测。
+
+`maxChars` 默认已是 **90,000**（按现网尺度校准）：现网末行 77,526 字符 ⇒ 占用 **86.1%**，
+余量 12,474 字符（~16%）。之前按契约给的 60,000 只够现网的 77.4%，会在 KEY 轨尾部咬人，
+所以默认值上调——接线时**不需要**再显式覆盖 `maxChars`。仍保留截断兜底（只丢整条，记
+`truncated`）：真到 P3 规模若超标，头一条证据应是台账里的 `truncated > 0`。
 
 ## 联调状态（已验证 / 待联调分开算）
 
@@ -217,7 +223,8 @@ modes   memory=summary  user=full  key=summary   branch=main  review=false
 
 1. **P3 规模**：默认库 `~/.local/share/los-memory/service.sqlite3` 还不存在（evolve 数据未导入），
    所以「340/4/450 条真实规模下的字符数、耗时、`truncated`、`mode`」全部没测过。
-2. **`maxChars` 的真实咬合点**：只有在 P3 规模下才知道该设 90,000 还是别的值。
+2. **`maxChars` 是否真的够**：默认 90,000 是按现网末行（77,526 字符）校准的；P3 导入后
+   若出现 `truncated > 0`，说明真实规模更大，再按台账调整（那时有证据，不靠估）。
 3. **宿主内活体生效**：本插件没有装进任何 profile（P2 硬约束），所以「注册后宿主真的把这段
    当成 runtime-context 物化」没有在活宿主里验证过；`shadow` 模式下「assemble 事件真的按预期
    频率触发、`context.agent` 真的带着 session/cwd」也没有活体验证（只用 fakeCtx 模拟过）；
@@ -226,7 +233,8 @@ modes   memory=summary  user=full  key=summary   branch=main  review=false
    要装进 profile 跑一段才知道（现在只有 2 行样本）。
 5. **`~/.dsh/memories` 一侧**：本插件只写自己的台账，不写 evolve 的注入账本；两本账的
    口径对齐是 `diff-ledgers` 的事，不做双向写入。
-6. **会话名称/别名**：P2 不注入（不声明 `sessionTitle`）。P4 是否补、补哪个服务，判不了。
+6. **会话名称/别名**：P2 不注入，只保留 session ID（决策：要额外声明 `sessionTitle` 并读
+   `aliases.json` 两个依赖，收益是可读性而非记忆正确性，P4 再说）。
 7. **审阅到期判定**：不做（P4）。
 
 ## 测试
@@ -258,6 +266,8 @@ totals: sessions evolve=326 ours=2 shared=1 … violations=1
   变大才是异常）。
 - 单侧会话（只在一侧出现）**只汇总不判红**：evolve 关掉之后新开的会话本来就没有 evolve 行，
   把它算成漂移会让这道门永远红。同理，台账每月几百个会话，逐条打印等于没输出——只列前三个。
+- **影子期用法：每天跑一次**（`node scripts/diff-ledgers.mjs`，或 `--month` 回看某个月）；
+  容差与 `one-sided` 口径不变。它是只读脚本，不写任何文件、不改台账。
 
 > 现在跑必然 exit 1：evolve 侧 340/4/450 条、我们侧 0 条——因为 **P3 的 evolve 数据还没导入
 > `service.sqlite3`**，我们的采集是 fail-open 的空结果。这正是这道门该说的话。
@@ -294,9 +304,10 @@ totals: sessions evolve=326 ours=2 shared=1 … violations=1
 "dsh-memory-inject": "link:/Users/echerlos/syncfolder/project/dsplugins/dsh-memory-inject",
 ```
 ```yaml
-# ② bundle 会自己插行；若要显式覆盖配置，在 profile patch 里给同一 id 加 config
+# ② 影子期不用改任何配置（默认 shadow，只记账不注入，与 evolve 并跑安全）
+#    切换时：先关 evolve 的 injectMemory，再给同一 id 加 config：
 - id: dsh-memory-inject
-  config: { maxChars: 90000 }
+  config: { mode: inject }   # maxChars 默认 90000 已按现网尺度校准，无需覆盖
 ```
 
 ⚠️ 顺序与模式：

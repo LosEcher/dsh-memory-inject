@@ -15,7 +15,7 @@ test('默认配置：八个键齐全，且与 P2 契约一致', () => {
   assert.equal(config.enabled, true)
   assert.equal(config.snapshotCommand, 'python3 -m memory_tool mem snapshot --json')
   assert.equal(config.maxEntries, 400)
-  assert.equal(config.maxChars, 60000)
+  assert.equal(config.maxChars, 90000, '默认按现网尺度校准（现网 77,526 字符 + ~16% 余量）')
   assert.equal(config.timeoutMs, 3000)
   assert.equal(config.injectKeyTrack, true)
   assert.equal(config.reviewReminder, false)

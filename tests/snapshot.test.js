@@ -66,7 +66,7 @@ test('argv 契约：追加 --cwd/--max-entries/--max-chars，且不重复 --json
   assert.deepEqual(run.calls[0].argv, [
     'python3', '-m', 'memory_tool', 'mem', 'snapshot', '--json',
     '--cwd', '/Users/echerlos/syncfolder/project/dsfolder',
-    '--max-entries', '400', '--max-chars', '60000',
+    '--max-entries', '400', '--max-chars', '90000',
   ])
   assert.equal(run.calls[0].options.cwd, '/tmp/los-memory-fixture')
   assert.equal(run.calls[0].options.timeoutMs, 3000)

@@ -15,7 +15,7 @@
 # cutover is explicit: turn evolve's `injectMemory` off, then set
 #
 #   - id: dsh-memory-inject
-#     config: { mode: inject, maxChars: 90000 }
+#     config: { mode: inject }   # maxChars 默认 90000（按现网尺度校准）
 #
 # Both plugins would otherwise use the prompt-context name `memory:snapshot`;
 # evolve guards the duplicate ("already registered") and only warns, so nothing
