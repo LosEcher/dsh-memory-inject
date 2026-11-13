@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "schema": 1,
+  "cwd": "/Users/echerlos/syncfolder/project/dsfolder",
+  "branch": "main",
+  "project": "7f3a0c21b9de",
+  "project_slug": "dsfolder",
+  "tracks": {
+    "memory": {
+      "mode": "summary",
+      "count": 3,
+      "entries": [
+        { "id": "aaaa1111", "summary": "会话头事实：x-opencode-session: {{session}}", "content_len": 44 },
+        { "id": "bbbb2222", "summary": "模板残留：{{ date }} 与 {{cwd}} 都应被降级成单花括号", "content_len": 52 },
+        { "id": "cccc3333", "summary": "裸双花括号残留 {{ 也必须在离开插件前降级", "content_len": 48 }
+      ]
+    },
+    "user": { "mode": "summary", "count": 0, "entries": [] },
+    "key": { "mode": "summary", "count": 0, "branch_filtered": true, "entries": [] }
+  },
+  "daily": { "date": "2026-11-13", "count": 0 },
+  "project_log": { "count": 7 },
+  "slots": {},
+  "degraded": []
+}

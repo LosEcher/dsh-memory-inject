@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "schema": 1,
+  "error": "ledger unavailable: service.sqlite3 is locked"
+}

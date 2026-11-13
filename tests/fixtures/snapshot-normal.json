@@ -1,0 +1,41 @@
+{
+  "ok": true,
+  "schema": 1,
+  "cwd": "/Users/echerlos/syncfolder/project/dsfolder",
+  "branch": "main",
+  "project": "7f3a0c21b9de",
+  "project_slug": "dsfolder",
+  "tracks": {
+    "memory": {
+      "mode": "summary",
+      "count": 3,
+      "entries": [
+        { "id": "1111aaaa", "summary": "门禁/工具的判据不得依赖调用者 PATH，必须自己探测能力", "content_len": 210 },
+        { "id": "2222bbbb", "summary": "退出码三态：0 pass / 1 fail / 2 判不了，2 不得折成 1", "content_len": 164 },
+        { "id": "3333cccc", "summary": "配置里的未知键必须 fail-closed 并点名（`_` 前缀是注释）", "content_len": 132 }
+      ]
+    },
+    "user": {
+      "mode": "full",
+      "count": 2,
+      "entries": [
+        { "id": "4444dddd", "summary": "先自己取证据再回报，不要把取证步骤交回给用户", "content_len": 96 },
+        { "id": "5555eeee", "summary": "推进任务倾向逐个走 + 同时给方案对比与替代路径", "content_len": 88 }
+      ]
+    },
+    "key": {
+      "mode": "summary",
+      "count": 3,
+      "branch_filtered": true,
+      "entries": [
+        { "id": "6666ffff", "summary": "宿主插件只在需要重载时才重载；client bundle 改动刷新即生效", "content_len": 175 },
+        { "id": "7777abcd", "summary": "体系里重复注册同名 systemPrompt context 会抛 already registered", "content_len": 143 },
+        { "id": "8888beef", "summary": "改 provider 引用前先确认该 id 在本 profile 真的注册过", "content_len": 129 }
+      ]
+    }
+  },
+  "daily": { "date": "2026-11-13", "count": 12 },
+  "project_log": { "count": 2772 },
+  "slots": { "home-egress": "socloud" },
+  "degraded": []
+}

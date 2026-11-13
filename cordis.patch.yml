@@ -1,0 +1,25 @@
+# dsh-memory-inject bundle patch: inserts the host row into the profile's
+# plugin roster. Host-only (no client half, no web routes, no agent tools).
+#
+# Registered seams depend on `mode` (default **shadow**):
+#   shadow  listens on the read-only `system-prompt/assemble` waterfall and only
+#           writes ~/.dsh/memory-inject/renders-YYYY-MM.jsonl — zero injection
+#   inject  registers the prompt context `memory:snapshot` (order 500)
+#
+# Install with `dsh plugin --profile <name> add <path-or-git-url>`; the bundle
+# patch is applied automatically, so do NOT insert this row again in the
+# profile patch (duplicate ids crash the loader).
+#
+# ⚠️ Shadow phase: with the default `mode: shadow` this row is a pure observer
+# and can live next to `dsh-memory-evolve` — it never touches a prompt. The
+# cutover is explicit: turn evolve's `injectMemory` off, then set
+#
+#   - id: dsh-memory-inject
+#     config: { mode: inject, maxChars: 90000 }
+#
+# Both plugins would otherwise use the prompt-context name `memory:snapshot`;
+# evolve guards the duplicate ("already registered") and only warns, so nothing
+# crashes — but which text the model sees would then depend on load order.
+- insert:
+    - id: dsh-memory-inject
+      name: 'dsh-memory-inject'

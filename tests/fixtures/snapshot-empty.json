@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "schema": 1,
+  "cwd": "/Users/echerlos/syncfolder/project/dsfolder",
+  "branch": "main",
+  "project": "7f3a0c21b9de",
+  "project_slug": "dsfolder",
+  "tracks": {
+    "memory": { "mode": "summary", "count": 0, "entries": [] },
+    "user": { "mode": "summary", "count": 0, "entries": [] },
+    "key": { "mode": "summary", "count": 0, "branch_filtered": true, "entries": [] }
+  },
+  "daily": { "date": "2026-11-13", "count": 0 },
+  "project_log": { "count": 0 },
+  "slots": {},
+  "degraded": []
+}

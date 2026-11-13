@@ -1,0 +1,33 @@
+{
+  "ok": true,
+  "schema": 1,
+  "cwd": "/Users/echerlos/syncfolder/project/dsfolder",
+  "branch": "main",
+  "project": "7f3a0c21b9de",
+  "project_slug": "dsfolder",
+  "tracks": {
+    "memory": {
+      "mode": "full",
+      "count": 2,
+      "entries": [
+        { "id": "1111aaaa", "summary": "门禁判据的短摘要", "content": "门禁/工具的判据不得依赖调用者 PATH，必须自己探测能力；失败注入要用可控夹具。", "content_len": 41 },
+        { "id": "2222bbbb", "summary": "退出码三态的短摘要", "content_len": 164 }
+      ]
+    },
+    "user": { "mode": "full", "count": 1, "entries": [
+      { "id": "4444dddd", "summary": "先自己取证据再回报", "content": "先自己取证据再回报，不要把取证步骤交回给用户。", "content_len": 24 }
+    ] },
+    "key": {
+      "mode": "full",
+      "count": 1,
+      "branch_filtered": true,
+      "entries": [
+        { "id": "6666ffff", "summary": "宿主插件重载口径", "content": "宿主插件只在需要重载时才重载；client bundle 改动刷新即生效。", "content_len": 31 }
+      ]
+    }
+  },
+  "daily": { "date": "2026-11-13", "count": 1 },
+  "project_log": { "count": 12 },
+  "slots": {},
+  "degraded": []
+}
