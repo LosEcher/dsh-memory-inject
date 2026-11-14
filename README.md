@@ -189,7 +189,7 @@ modes   memory=summary  user=full  key=summary   branch=main  review=false
 | --- | --- | --- | --- | --- |
 | 1 会话身份 | 有（名称/别名/ID） | — | **有 ID 行，无名称/别名** | P2 只 `inject:['systemPrompt']`，不声明 `sessionTitle` 依赖，也不读 `aliases.json`（不碰 `~/.dsh/memories`） |
 | 2 长期记忆 | 有（摘要） | 340 条 / 31,556 字符 | **有**（同款标题与 `- [id] 摘要` 形状） | 条目数由 los-memory 快照决定；fixture 3 条 |
-| 3 用户档案 | 有（full 全文） | 4 条 / 1,187 字符 | **有，但是摘要 + `[id]`** | 契约正文永不返回（los-memory `150e2b8` 设计），全文走 `expand`；这是**语义差异**，不是实现差异 |
+| 3 用户档案 | 有（full 全文） | 4 条 / 1,187 字符 | **有，但是摘要 + `[id]`（468 字符）** | 契约正文永不返回（los-memory `150e2b8` 设计），全文走 `expand`；**2026-11-14 用户拍板接受**，属已接受的语义差异，不是实现差异 |
 | 4 本项目关键记忆 | 有（摘要 + 分支过滤） | 450 条 / 44,085 字符 | **有**（分支过滤交给 los-memory，`branch_unresolved` 时标注「未按分支过滤」） | 不自己解析 git，避免同一事实两个真源 |
 | 5 读取提示 + 分支 + 收尾纪律 + 无时间戳 | 有 | — | **有** | 去掉 dtodo 提示（dtodo 已归 `dsh-host-tools`），收尾纪律保留「带工具调用的消息结束不了 turn」 |
 | 6 审查到期提醒 | 有（到期才出现；本次 `review:false`） | 0 | **占位开关，默认关，永不声称到期** | 到期判定属 P4；不在 P2 造第二套计数器 |
@@ -317,3 +317,37 @@ totals: sessions evolve=326 ours=2 shared=1 … violations=1
 2. **切换**：先关 evolve 的 `injectMemory`，再把本插件 `mode` 改成 `inject`。两者都用
    prompt-context 名 `memory:snapshot`；evolve 对重复注册是「告警并跳过」而不是崩，
    所以同时开着不会炸树，但模型最终看到哪一段就取决于加载顺序了。
+
+## 观测期（2026-11-14 起 14 天，mode=inject 已上线）
+
+**现状**：web profile 里 `dsh-memory-inject.mode = inject`、`dsh-memory-evolve.injectMemory = false`
+（evolve 的 memory 工具 / skill_manage / dtodo 全部保留，只关注入面）。改法是一次配置热重放，
+备份 `~/.dsh/profiles/web/cordis.patch.yml.bak-20261114-pre-inject`。**实测生效判据**：渲染台账出现
+`mode: inject` 行，且宿主 system prompt 里的记忆段变成 `- [unit_…] 摘要` 形态（不再是 `[id:8hex]`）。
+
+**为什么必须成对翻**：宿主侧同名 context（`memory:snapshot`）重复注册会抛
+`"prompt context ... is already registered"`（`packages/core/system-prompt` 的 NamedEntries），
+所以"同时开两段注入"这条 A/B 路线在宿主层不成立；观测期的对照靠**同一份数据、两套渲染器**
+的历史台账（`diff-ledgers.mjs`）+ 当下的健康判据（`observe.mjs`）。
+
+**用户档案轨的定稿（2026-11-14 用户拍板）**：接受「摘要 + `[id]` expand 手柄」，不补正文。
+原因是 los-memory 的 payload 契约「正文不返回」（`150e2b8`），而 user 轨只有 4 条、摘要已能定位；
+补正文只多 ~719 字符（占总量 0.9%），收益不抵契约分叉的代价。分节对照表里那一行的"语义差异"
+因此是**已接受**的差异，不再算待办。
+
+**定时判据（两个 launchd 作业，已登记 `.scheduler/registry.json`）**
+
+| 作业 | 触发 | 作用 |
+| --- | --- | --- |
+| `com.echerlos.los-memory-import` | 每 1h | `mem import-evolve` 把 `~/.dsh/memories` 的增量灌进账本（幂等，updated 恒 0）。**没有它，注入会静默丢新记忆**：payload 由 `mem snapshot` 从账本渲染 |
+| `com.echerlos.memory-inject-observe` | 每 2h | `scripts/observe-run.sh` → `observe.mjs` 8 项判据，落账 `~/.dsh/memory-inject/observe-YYYY-MM.jsonl`，失败按小时幂等推飞书 |
+
+`observe.mjs` 的判据：config（翻转真在配置上）/ freshness（最新渲染 ≤12h）/ errors（翻转后 ok:false=0）/
+truncated（翻转后截断=0）/ bands（三轨字符区间）/ evolve-off（翻转后 evolve 不再产出注入行）/
+currency（源条目 vs 账本 active units，容差 150）/ inject-path（最新行 mode=inject）。
+**观测窗口起点取"第一条 mode=inject 渲染行"**，不是 fixed 时间窗——翻转前的 `exit:2` 与一次 1,553 条整条
+截断都是配置过渡期的历史工件，拿它们判"现在坏了"就是拿考古结论当体检报告。
+
+**回滚**（一次配置热重放，约 15s 生效）：`dsh-memory-inject.mode` 改回 `shadow` +
+删掉 evolve 段的 `injectMemory: false` 两行；用 `observe.mjs` 复核（`config` / `inject-path` 两项应变红，
+其余仍绿 = 回到了影子期，不是注入坏了）。
