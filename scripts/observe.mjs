@@ -10,7 +10,8 @@
  *   2. `freshness`  最近一次渲染有多新（仪器沉默本身就是结论）
  *   3. `errors`     窗口内是否出现 `ok:false`（子命令 exit 2 = 判不了，不是通过）
  *   4. `truncated`  窗口内是否发生整条截断（体积超标的第一条证据）
- *   5. `bands`      最新成功行三轨字符是否落在实测区间（memory 28–42k / key 38–56k / user 0.25–0.9k）
+ *   5. `bands`      三轨字符是否落在实测区间：memory 28–42k / user 0.25–0.9k **每一行都判**，
+ *                  key 38–56k **只对 primary scope 判**（key 按项目注入，别的项目是另一把尺子）
  *   6. `evolve-off` 观测期内 evolve 不应再产出注入行（否则等于双写两份记忆）
  *   7. `currency`   账本应被小时级导入追平（源条目数 vs 账本 active units，逐轨）
  *   8. `inject-path` 最新行 `mode` 必须是 `inject`（`shadow` 说明翻转没生效）
@@ -26,6 +27,7 @@ import { readFileSync, existsSync, readdirSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 const HOME = homedir()
 const RENDER_DIR = join(HOME, '.dsh', 'memory-inject')
@@ -35,14 +37,43 @@ const PROFILE = join(HOME, '.dsh', 'profiles', 'web', 'cordis.patch.yml')
 const LEDGER = join(HOME, '.local', 'share', 'los-memory', 'service.sqlite3')
 const LOS_MEMORY_REPO = join(HOME, 'syncfolder', 'project', 'los-memory')
 
-/** 实测区间（2026-11-14 基线，配置稳定后）：memory 34,696 / key 45,685 / user 468。 */
-const BANDS = {
+/**
+ * 实测区间（2026-11-14 基线，配置稳定后）：memory 34,696 / key 45,685 / user 468。
+ *
+ * ⚠️ **key 轨的区间只属于一个 scope**（2026-11-14 实测踩到）：key 是**按项目**注入的，
+ * 同一个宿主上 cantool 会话的 key 轨只有 3,374 字符（32 条），dsfolder 会话是 45,788。
+ * 拿"最新一行"无条件套 dsfolder 的区间，会把别的项目的正常注入判成 FAIL（假红）——
+ * 而假红的代价是真红没人看。所以拆成两层：**全局轨（memory/user）每一行都该在区间内**
+ * （它们不随项目变），**key 轨只对 primary scope 判**，其他 scope 的尺寸只作信息，
+ * 不参与判定；primary scope 在窗口里没有行 ⇒ 这一半**判不了（na）**，不冒充通过。
+ */
+export const GLOBAL_BANDS = {
   memory: [28_000, 42_000],
-  key: [38_000, 56_000],
   user: [250, 900],
 }
+
+/** key 轨区间：只对 primary scope（默认 dsfolder）成立。 */
+export const KEY_BAND = [38_000, 56_000]
+
+/** primary scope：key 轨基线的归属项目。可用 `--primary-cwd` 覆盖。 */
+export const DEFAULT_PRIMARY_CWD = join(HOME, 'syncfolder', 'project', 'dsfolder')
 /** 账本允许的落后量（小时级导入下实测创建 60–70 条/13h，远低于此阈值）。 */
 const CURRENCY_TOLERANCE = 150
+
+/** @returns {boolean} true when this file is the process entry point (realpath-safe). */
+function isMainModule() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  const self = realpathSync(fileURLToPath(import.meta.url))
+  for (const candidate of [entry, realpathSync(entry)]) {
+    try {
+      if (realpathSync(candidate) === self) return true
+    } catch {
+      /* entry may not exist (tests) — ignore */
+    }
+  }
+  return false
+}
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(`--${name}`)
@@ -50,6 +81,56 @@ function arg(name, fallback) {
   const raw = process.argv[i + 1]
   const n = Number(raw)
   return Number.isFinite(n) ? n : fallback
+}
+
+/**
+ * Judge the three track character bands.
+ *
+ * Pure function (no IO) so the scope rule can be tested with fixture rows:
+ * global tracks are judged on the newest row; the key band is judged on the
+ * newest row **of the primary scope** and reported (never failing) elsewhere.
+ *
+ * @param {{rows: object[], primaryCwd?: string}} input - post-flip ok rows (oldest first).
+ * @returns {{verdict: 'pass'|'fail'|'na', detail: string}}
+ */
+export function judgeBands({ rows, primaryCwd = DEFAULT_PRIMARY_CWD } = {}) {
+  const list = Array.isArray(rows) ? rows.filter((r) => r && r.chars) : []
+  if (list.length === 0) return { verdict: 'na', detail: '判不了：窗口内没有带 chars 的渲染行' }
+  const newest = list[list.length - 1]
+  const failures = []
+  for (const [track, [lo, hi]] of Object.entries(GLOBAL_BANDS)) {
+    const value = Number(newest.chars?.[track] ?? 0)
+    if (!(value >= lo && value <= hi)) failures.push(`${track}=${value} 不在 [${lo},${hi}]`)
+  }
+
+  const sameScope = (row) => {
+    const cwd = typeof row?.cwd === 'string' ? row.cwd.replace(/\/+$/, '') : ''
+    const want = String(primaryCwd ?? '').replace(/\/+$/, '')
+    return cwd !== '' && want !== '' && (cwd === want || cwd.startsWith(`${want}/`))
+  }
+  const primaryRows = list.filter(sameScope)
+  let keyUnjudgeable = false
+  let keyText
+  if (primaryRows.length === 0) {
+    keyUnjudgeable = true
+    keyText = 'key 判不了（窗口内没有 primary scope 的渲染行）'
+  } else {
+    const keyNewest = primaryRows[primaryRows.length - 1]
+    const keyValue = Number(keyNewest.chars?.key ?? 0)
+    const [lo, hi] = KEY_BAND
+    if (!(keyValue >= lo && keyValue <= hi)) failures.push(`key=${keyValue} 不在 [${lo},${hi}]（scope=${keyNewest.cwd}）`)
+    keyText = `key=${keyValue}@primary`
+  }
+
+  if (failures.length > 0) return { verdict: 'fail', detail: failures.join('；') }
+  const others = [...new Set(list.filter((r) => !sameScope(r)).map((r) => r.cwd))]
+    .filter(Boolean)
+    .slice(0, 3)
+  const otherText = others.length === 0 ? '' : `；其他 scope 的 key 尺寸不参与判定（${others.join(', ')}）`
+  return {
+    verdict: keyUnjudgeable ? 'na' : 'pass',
+    detail: `memory=${newest.chars.memory} user=${newest.chars.user} ${keyText}（总 ${newest.chars.total}）${otherText}`,
+  }
 }
 const WINDOW_HOURS = arg('window-hours', 12)
 const FRESH_HOURS = arg('fresh-hours', 12)
@@ -234,13 +315,9 @@ function main() {
   )
   push('truncated', truncated === 0 ? 'pass' : 'fail', `翻转后被整条丢弃 ${truncated} 条（>0 说明体积超标，先调 maxChars 或降 summary-chars）`)
 
-  // 5. 三轨字符区间
-  const bandFailures = []
-  for (const [track, [lo, hi]] of Object.entries(BANDS)) {
-    const value = newest.chars?.[track] ?? 0
-    if (value < lo || value > hi) bandFailures.push(`${track}=${value} 不在 [${lo},${hi}]`)
-  }
-  push('bands', bandFailures.length === 0 ? 'pass' : 'fail', bandFailures.length === 0 ? `memory=${newest.chars.memory} key=${newest.chars.key} user=${newest.chars.user}（总 ${newest.chars.total}）` : bandFailures.join('；'))
+  // 5. 三轨字符区间（全局轨逐行判；key 轨只判 primary scope —— 见 GLOBAL_BANDS 的注释）
+  const bands = judgeBands({ rows: judged, primaryCwd: arg('primary-cwd', DEFAULT_PRIMARY_CWD) })
+  push('bands', bands.verdict, bands.detail)
 
   // 6. evolve 是否仍在注入（锚点同上：翻转生效时刻，不是窗口起点）。
   const evolveRows = readRecentJsonl(EVOLVE_DIR, 'injections-')
@@ -294,4 +371,8 @@ function main() {
   process.exit(failures.length === 0 ? 0 : 1)
 }
 
-main()
+// 入口守卫：被 import（测试用）时**不执行** main。
+// ⚠️ 比较前两边都要 realpath：macOS 上 /tmp 是 /private/tmp 的符号链接，
+// 只比 pathToFileURL(argv[1]) 会让守卫永不成立——那样门禁会"一句不打印、退出 0"
+// （假绿，本仓记过这个形态）。这里两个表示都试。
+if (isMainModule()) main()
