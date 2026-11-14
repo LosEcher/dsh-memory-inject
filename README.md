@@ -348,6 +348,12 @@ currency（源条目 vs 账本 active units，容差 150）/ inject-path（最�
 **观测窗口起点取"第一条 mode=inject 渲染行"**，不是 fixed 时间窗——翻转前的 `exit:2` 与一次 1,553 条整条
 截断都是配置过渡期的历史工件，拿它们判"现在坏了"就是拿考古结论当体检报告。
 
+**待裁决冲突也进注入面（2026-11-14）**：`mem snapshot` 的 `conflicts{open,ids}` 非空时，纪律段多一行
+「有 N 条待裁决冲突（conflict-x）：用 `mem conflicts` 看双方、`mem resolve <id> --action …` 裁决」。
+理由是本仓自己的纪律——**判据必须有人消费**：写侧接入后「同一槽位两条互斥断言」只有模型自己看得见，
+人不在上下文里，光有 `mem conflicts` 命令等于没人看。0 条 / 字段缺失 / 形状坏时**不渲染**（空态不能冒充
+"没有冲突"），有两条负向测试钉住。
+
 **回滚**（一次配置热重放，约 15s 生效）：`dsh-memory-inject.mode` 改回 `shadow` +
 删掉 evolve 段的 `injectMemory: false` 两行；用 `observe.mjs` 复核（`config` / `inject-path` 两项应变红，
 其余仍绿 = 回到了影子期，不是注入坏了）。

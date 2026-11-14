@@ -218,3 +218,26 @@ test('snapshot 为 null（采集失败）⇒ 仍输出会话段 + 纪律段，�
   assert.equal(text.includes('## 本项目关键记忆'), false)
   assert.ok(text.includes(TEXT.turnEnd))
 })
+
+test('冲突提示：只有 payload 明确给出 open>0 才渲染（且带可操作 id）', () => {
+  const snapshot = structuredClone(fixture('snapshot-normal.json'))
+  snapshot.conflicts = { open: 2, ids: ['conflict-7', 'conflict-9'], known: true }
+  const { text } = render(snapshot)
+  assert.ok(text.includes('2 条待裁决冲突'), '应渲染冲突计数')
+  assert.ok(text.includes('conflict-7'), '应给出可操作的 id')
+  assert.ok(text.includes('mem resolve'), '应给出裁决命令')
+})
+
+test('冲突提示负向控制：字段缺失 / open=0 / 形状坏 都不渲染（不冒充"没有冲突"）', () => {
+  const missing = structuredClone(fixture('snapshot-normal.json'))
+  delete missing.conflicts
+  assert.ok(!render(missing).text.includes('待裁决冲突'))
+
+  const zero = structuredClone(fixture('snapshot-normal.json'))
+  zero.conflicts = { open: 0, ids: [], known: true }
+  assert.ok(!render(zero).text.includes('待裁决冲突'))
+
+  const malformed = structuredClone(fixture('snapshot-normal.json'))
+  malformed.conflicts = { open: '2', ids: 'conflict-1' }
+  assert.ok(!render(malformed).text.includes('待裁决冲突'), '类型不对时宁可不提示，也不能瞎猜')
+})
