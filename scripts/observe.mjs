@@ -7,35 +7,54 @@
  * 是否还健康**，给定时作业用：
  *
  *   1. `config`     翻转是否真的落在配置上（inject 的 mode=inject；evolve 的 injectMemory=false）
- *   2. `freshness`  最近一次渲染有多新（仪器沉默本身就是结论）
- *   3. `errors`     窗口内是否出现 `ok:false`（子命令 exit 2 = 判不了，不是通过）
- *   4. `truncated`  窗口内是否发生整条截断（体积超标的第一条证据）
+ *   2. `freshness`  最近一次渲染有多新。**空窗不等于坏**（见下）：≤ fresh-hours 通过；空窗判 **na**
+ *                  （仅凭台账无法区分「没有流量」与「仪器坏了」）；连续静默超过
+ *                  `--silent-hard-hours`（默认 72h）才判 fail —— 那是观测窗失去证据，不是"路径坏了"
+ *   3. `errors`     翻转后是否出现 `ok:false`（锚点未确立 ⇒ **na**，不得拿空窗口冒充通过）
+ *   4. `truncated`  翻转后是否发生整条截断（体积超标的第一条证据；锚点未确立 ⇒ na）
  *   5. `bands`      三轨字符是否落在实测区间：memory 28–42k / user 0.25–0.9k **每一行都判**，
  *                  key 38–56k **只对 primary scope 判**（key 按项目注入，别的项目是另一把尺子）
  *   6. `evolve-off` 观测期内 evolve 不应再产出注入行（否则等于双写两份记忆）
  *   7. `currency`   账本应被小时级导入追平（源条目数 vs 账本 active units，逐轨）
  *   8. `inject-path` 最新行 `mode` 必须是 `inject`（`shadow` 说明翻转没生效）
+ *   9. `path-probe` **活体探针**：当场跑一次真实 `snapshotCommand` + 渲染（**不写台账**），证明
+ *                  「数据源 → 契约 → 渲染」此刻仍然通。它是 freshness 空窗的补位判据：没有流量时，
+ *                  只有它能为"注入面还活着"提供正面证据。工具缺失 ⇒ na（判不了）、契约/渲染坏 ⇒ fail。
  *
- * 退出码：0 = 全部通过；1 = 有真实失败；2 = 判不了（输入缺失/解析失败）。
+ * 为什么 freshness 不能见空窗就 red（2026-11-15 实测，观测窗 D+1 真事故）：
+ *   渲染行只在**有会话装配 prompt** 时产生，而本机夜间 16.3h 没有任何 web profile 会话
+ *   （宿主 daemon 全程 healthy、无重启，cankey/scheduler 会话走的是别的 profile）⇒ 旧判据
+ *   （12h 硬阈值）每晚稳定给 2 条假 red。假 red 的代价是真 red 没人看。所以「无渲染」必须落到 na，
+ *   由 path-probe 回答"路径还通吗"、由下一次真实渲染回答"注入真的发生了吗"。
+ *
+ * 退出码：0 = 全部通过（na 不是失败）；1 = 有真实失败；2 = 判不了（输入缺失/解析失败）。
  *
  * 用法：
  *   node scripts/observe.mjs                 # 人看
  *   node scripts/observe.mjs --json          # 机读（定时作业用）
- *   node scripts/observe.mjs --window-hours 24 --fresh-hours 12
+ *   node scripts/observe.mjs --window-hours 24 --fresh-hours 12 --silent-hard-hours 72
+ *   node scripts/observe.mjs --no-probe      # 跳活体探针（离线/沙箱用）
  */
 import { readFileSync, existsSync, readdirSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { resolveConfig } from '../lib/config.js'
+import { dshHome } from '../lib/ledger.js'
+import { renderSnapshotBody } from '../lib/render.js'
+import { createSnapshotReader, runCommandSync } from '../lib/snapshot.js'
 
 const HOME = homedir()
-const RENDER_DIR = join(HOME, '.dsh', 'memory-inject')
-const EVOLVE_DIR = join(HOME, '.dsh', 'memories', 'events')
-const MEMORIES = join(HOME, '.dsh', 'memories')
-const PROFILE = join(HOME, '.dsh', 'profiles', 'web', 'cordis.patch.yml')
-const LEDGER = join(HOME, '.local', 'share', 'los-memory', 'service.sqlite3')
-const LOS_MEMORY_REPO = join(HOME, 'syncfolder', 'project', 'los-memory')
+// 路径一律从宿主状态根推（`DSH_HOME` 优先）：判据要么读真实宿主，要么被测试指向夹具，
+// 不允许"同一份判据在不同 cwd 下读不同文件"。
+const DSH = dshHome()
+const RENDER_DIR = join(DSH, 'memory-inject')
+const EVOLVE_DIR = join(DSH, 'memories', 'events')
+const MEMORIES = join(DSH, 'memories')
+const PROFILE = join(DSH, 'profiles', 'web', 'cordis.patch.yml')
+// 账本不在 DSH_HOME 下（los-memory 自己的状态根），所以给一个显式覆盖点供夹具使用。
+const LEDGER = process.env.LOS_MEMORY_DB || join(HOME, '.local', 'share', 'los-memory', 'service.sqlite3')
 
 /**
  * 实测区间（2026-11-14 基线，配置稳定后）：memory 34,696 / key 45,685 / user 468。
@@ -132,8 +151,162 @@ export function judgeBands({ rows, primaryCwd = DEFAULT_PRIMARY_CWD } = {}) {
     detail: `memory=${newest.chars.memory} user=${newest.chars.user} ${keyText}（总 ${newest.chars.total}）${otherText}`,
   }
 }
+
+/**
+ * 新鲜度（纯函数，三态）。
+ *
+ * 判据的分层理由是实测出来的（观测窗 D+1，2026-11-15）：渲染行只在**有会话装配 prompt**
+ * 时产生，而本机夜间可以有 16.3h 完全没有 web profile 会话。这时"最新渲染很旧"**不是**
+ * "注入坏了"的证据——它同时兼容两种状态：没有流量 / 仪器坏了。把兼容多解的状态判成 fail
+ * 就是假红（每晚 2 条），而假红会让真红没人看。
+ *
+ *   ≤ freshHours            → pass（有近期渲染，正向证据）
+ *   ≤ hardHours（空窗）      → na（判不了；正面证据由 path-probe 给、真实注入由下一次渲染给）
+ *   > hardHours             → fail（**观测窗失去注入证据**，不是断言"路径坏了"）
+ *
+ * @param {{ageH?: number, freshHours?: number, hardHours?: number, newestTs?: string|null}} input
+ * @returns {{verdict: 'pass'|'na'|'fail', detail: string}}
+ */
+export function judgeFreshness({ ageH, freshHours = 12, hardHours = 72, newestTs = null } = {}) {
+  const ts = newestTs === null ? '' : `ts=${newestTs}`
+  if (!Number.isFinite(ageH) || ageH < 0) {
+    return { verdict: 'na', detail: `判不了：没有可解析的渲染时间戳 ${ts}`.trimEnd() }
+  }
+  const age = `${ageH.toFixed(1)} h`
+  if (ageH <= freshHours) {
+    return { verdict: 'pass', detail: `最新成功渲染 ${age} 前（阈值 ${freshHours} h）${ts}`.trimEnd() }
+  }
+  if (ageH <= hardHours) {
+    return {
+      verdict: 'na',
+      detail:
+        `最新成功渲染 ${age} 前（>${freshHours} h 且 ≤${hardHours} h 硬上限）：无渲染空窗 —— ` +
+        `仅凭台账无法区分「没有流量」与「仪器坏了」⇒ 不判通过也不判失败（路径由 path-probe 独立证）${ts}`.trimEnd(),
+    }
+  }
+  return {
+    verdict: 'fail',
+    detail:
+      `最新成功渲染 ${age} 前：连续静默超过硬上限 ${hardHours} h —— ` +
+      `观测窗已失去注入证据（这不是"无流量"能解释的正常态；先看 path-probe 与宿主状态，再决定处置）${ts}`.trimEnd(),
+  }
+}
+
+/**
+ * 翻转后的 errors / truncated（纯函数，三态）。
+ *
+ * ⚠️ 锚点未确立时**必须 na**。旧实现里 `judged` 退化成空数组，于是"0 行失败/0 条截断"
+ * 被当成 pass —— 那是空集上的通过，属本仓反复记的假绿形态（没有证据 ≠ 证据表明没问题）。
+ *
+ * @param {{rows?: object[], flipAt?: number|null, windowStart?: number}} input
+ *   rows = 渲染台账全部行；flipAt = 第一条 `mode=inject && ok!==false` 的 ts（毫秒）。
+ * @returns {{errors: {state: string, detail: string}, truncated: {state: string, detail: string}}}
+ */
+export function judgeFlipChecks({ rows, flipAt, windowStart = 0 } = {}) {
+  const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r.ts === 'string') : []
+  if (!Number.isFinite(flipAt)) {
+    const detail = '判不了：台账里还没有 mode=inject 的成功渲染行（翻转锚点未确立）'
+    return { errors: { state: 'na', detail }, truncated: { state: 'na', detail } }
+  }
+  const from = Math.max(Number.isFinite(windowStart) ? windowStart : 0, flipAt)
+  const judged = list.filter((r) => Date.parse(r.ts) >= from)
+  const failed = judged.filter((r) => r.ok === false)
+  const truncated = judged.reduce(
+    (acc, r) => acc + (r.truncated?.memory ?? 0) + (r.truncated?.user ?? 0) + (r.truncated?.key ?? 0),
+    0,
+  )
+  return {
+    errors: {
+      state: failed.length === 0 ? 'pass' : 'fail',
+      detail: `翻转后 ok:false ${failed.length} 行（判据窗口 ${judged.length} 行）`,
+    },
+    truncated: {
+      state: truncated === 0 ? 'pass' : 'fail',
+      detail: `翻转后被整条丢弃 ${truncated} 条（>0 说明体积超标，先调 maxChars 或降 summary-chars）`,
+    },
+  }
+}
+
+/**
+ * 活体探针（三态）：走**生产同一条取数路径**（`createSnapshotReader` 负责拼
+ * `--cwd/--max-entries/--max-chars`、按线上 `timeoutMs` 计时、校验契约缓存），再用**同一个
+ * 渲染器**渲染，**不写台账**。
+ *
+ * 为什么必须有它：freshness 空窗时台账里没有正面证据，只剩"没有坏消息"。探针把
+ * 「数据源 → 契约 → 渲染」这条链重新跑一遍，把"注入面此刻还活着"变成有证据的断言
+ * （而不是靠"最近没人报错"）。它**不**证明宿主真的调用了 hook —— 那只能由真实渲染行回答，
+ * 两者互补，不能互相顶替。
+ *
+ * 三态口径（本仓 0/1/2 契约）：命令/工具不可用（`spawn_failed`: ENOENT/EACCES）⇒ **na**
+ * （判不了，不是坏）；超时、非零退出、输出非 JSON、契约不符、渲染抛错/空 body/整条截断 ⇒
+ * **fail**（真问题，且都是"线上注入也会同样坏"的形态）。
+ *
+ * @param {{config?: object, cwd?: string, timeoutMs?: number|null, run?: Function, now?: Function}} input
+ * @returns {{verdict: 'pass'|'na'|'fail', detail: string}}
+ */
+export function probeRenderPath({
+  config,
+  cwd = DEFAULT_PRIMARY_CWD,
+  timeoutMs = null,
+  run = runCommandSync,
+  now = Date.now,
+} = {}) {
+  let resolved
+  try {
+    resolved = config ?? resolveConfig({})
+  } catch (error) {
+    return { verdict: 'fail', detail: `配置不可解析：${error instanceof Error ? error.message : String(error)}` }
+  }
+  if (resolved.enabled === false) return { verdict: 'na', detail: '判不了：插件 enabled=false（不渲染任何东西）' }
+  const effective = Number.isFinite(timeoutMs) && timeoutMs > 0 ? { ...resolved, timeoutMs } : resolved
+
+  const started = now()
+  const readSnapshot = createSnapshotReader({ config: effective, run, now, log: () => {} })
+  const acquisition = readSnapshot(cwd)
+  const elapsedMs = Math.max(0, now() - started)
+  if (acquisition?.ok !== true) {
+    const reason = String(acquisition?.reason ?? 'unknown')
+    const detail = acquisition?.detail === undefined ? '' : `：${String(acquisition.detail).slice(0, 160)}`
+    if (reason === 'spawn_failed') {
+      return { verdict: 'na', detail: `判不了：数据源命令不可用（${reason}${detail}）` }
+    }
+    return { verdict: 'fail', detail: `数据源取数失败（${reason}${detail}）` }
+  }
+
+  let rendered
+  try {
+    rendered = renderSnapshotBody({ config: effective, snapshot: acquisition.snapshot, cwd })
+  } catch (error) {
+    return { verdict: 'fail', detail: `渲染抛错：${error instanceof Error ? error.message : String(error)}` }
+  }
+  const meta = rendered?.meta ?? {}
+  const chars = meta.chars ?? {}
+  const truncated =
+    (meta.truncated?.memory ?? 0) + (meta.truncated?.user ?? 0) + (meta.truncated?.key ?? 0)
+  const total = Number(chars.total)
+  const memory = Number(chars.memory)
+  if (!Number.isFinite(total) || total <= 0) {
+    return { verdict: 'fail', detail: '渲染出空 body（数据源有响应，但渲染结果 0 字符）' }
+  }
+  if (!Number.isFinite(memory) || memory <= 0) {
+    return { verdict: 'fail', detail: `渲染里 memory 轨为 0（memory 是主注入面；总 ${total} 字符却无 memory 内容）` }
+  }
+  if (truncated > 0) {
+    return { verdict: 'fail', detail: `探针渲染发生整条截断 ${truncated} 条（体积超标，先调 maxChars 或降 summary-chars）` }
+  }
+  return {
+    verdict: 'pass',
+    detail:
+      `活体路径已证：渲染 ${total} chars（memory=${chars.memory} key=${chars.key} user=${chars.user}），` +
+      `${elapsedMs} ms，未写台账`,
+  }
+}
+
 const WINDOW_HOURS = arg('window-hours', 12)
 const FRESH_HOURS = arg('fresh-hours', 12)
+const SILENT_HARD_HOURS = arg('silent-hard-hours', 72)
+const PROBE_TIMEOUT_MS = arg('probe-timeout-ms', 0) // 0 = 用线上 timeoutMs
+const PROBE_ENABLED = !process.argv.includes('--no-probe')
 const JSON_OUT = process.argv.includes('--json')
 
 const unjudgeable = (reason) => {
@@ -175,7 +348,21 @@ function readRecentJsonl(dir, prefix) {
   return rows
 }
 
-/** profile patch 里 `- id: dsh-memory-inject` 那一段的 mode，与 evolve 段的 injectMemory。 */
+/**
+ * 解析 profile patch 里 `- id: dsh-memory-inject` 那一段的**线上配置**，以及 evolve 段的
+ * `injectMemory`。
+ *
+ * 为什么要整段解析而不是只读 mode：path-probe 必须按**线上那条路径**跑才有意义。只读 mode
+ * 时探针会用 DEFAULTS（maxChars 90000 / 无 `--summary-chars 80`），于是它测的是"默认配置下的
+ * 渲染"，而线上配置 `maxChars: 100000` + `--summary-chars 80` 才是真在注入的那套
+ * —— 第一版就踩到了：探针用默认 160 字摘要渲染，报出 key 轨截断 206 条，而线上同一时刻 0 截断。
+ * 这是"仪器测了用户走不到的路径"，正是本仓记过的形态。
+ *
+ * YAML 只支持这里出现的子集：`key: scalar`、单双引号标量、`#` 注释行不参与匹配。
+ * 未知键仍交给 `resolveConfig` fail-closed 点名。
+ *
+ * @returns {{mode: string|null, evolveInjectionOff: boolean, evolveHasKey: boolean, raw: object}|null}
+ */
 function readConfig() {
   if (!existsSync(PROFILE)) return null
   const lines = readFileSync(PROFILE, 'utf8').split('\n')
@@ -193,11 +380,54 @@ function readConfig() {
   }
   const injectBlock = block('dsh-memory-inject')
   if (injectBlock === null) return null
-  const modeMatch = injectBlock.match(/^\s*mode:\s*(\w+)\s*$/m)
+
+  const scalar = (text, key) => {
+    const match = text.match(new RegExp(`^\\s*${key}:\\s*(.+?)\\s*$`, 'm'))
+    if (match === null) return undefined
+    let value = match[1].trim()
+    if (value.length >= 2 && ((value.startsWith("'") && value.endsWith("'")) || (value.startsWith('"') && value.endsWith('"')))) {
+      value = value.slice(1, -1)
+    }
+    return value
+  }
+  const int = (text, key) => {
+    const value = scalar(text, key)
+    if (value === undefined || !/^\d+$/.test(value)) return undefined
+    const parsed = Number(value)
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+  }
+  const bool = (text, key) => {
+    const value = scalar(text, key)
+    if (value === 'true') return true
+    if (value === 'false') return false
+    return undefined
+  }
+
+  const raw = {}
+  const mode = scalar(injectBlock, 'mode')
+  if (mode !== undefined) raw.mode = mode
+  for (const key of ['snapshotCommand', 'losMemoryRepo']) {
+    const value = scalar(injectBlock, key)
+    if (value !== undefined && value.length > 0) raw[key] = value
+  }
+  for (const key of ['maxEntries', 'maxChars', 'timeoutMs']) {
+    const value = int(injectBlock, key)
+    if (value !== undefined) raw[key] = value
+  }
+  for (const key of ['enabled', 'injectKeyTrack', 'reviewReminder']) {
+    const value = bool(injectBlock, key)
+    if (value !== undefined) raw[key] = value
+  }
+
   const evolveBlock = block('dsh-memory-evolve') ?? ''
   const evolvInjection = /^\s*injectMemory:\s*false\s*$/m.test(evolveBlock)
   const evolveHasKey = /^\s*injectMemory:/m.test(evolveBlock)
-  return { mode: modeMatch ? modeMatch[1] : null, evolveInjectionOff: evolveHasKey && evolvInjection, evolveHasKey }
+  return {
+    mode: mode ?? null,
+    evolveInjectionOff: evolveHasKey && evolvInjection,
+    evolveHasKey,
+    raw,
+  }
 }
 
 /** 源侧条目数（与 `mem import-evolve` 同一切分口径：独占一行的 § 才算分隔符）。 */
@@ -250,9 +480,13 @@ function countLedgerUnits() {
   if (!existsSync(LEDGER)) return null
   const sql = `select track, count(*) from units where state='active' group by track;`
   const res = spawnSync('sqlite3', [`file:${LEDGER}?mode=ro`, sql], { encoding: 'utf8' })
-  if (res.status !== 0 || !res.stdout) return null
+  // ⚠️ 空结果是**合法状态**（全新/刚清理的账本 units=0），不是"读不到账本"：
+  // 旧写法把 `!res.stdout` 也当失败，于是空账本会被判成 currency fail（假红）。
+  // 判"读不到"只看退出码（表缺失/文件损坏都非 0）。
+  if (res.status !== 0) return null
   const out = {}
-  for (const line of res.stdout.trim().split('\n')) {
+  for (const line of String(res.stdout ?? '').trim().split('\n')) {
+    if (!line) continue
     const [track, count] = line.split('|')
     if (track) out[track] = Number(count)
   }
@@ -288,13 +522,15 @@ function main() {
     )
   }
 
-  // 2. 新鲜度
+  // 2. 新鲜度（三态：空窗 ⇒ na，见 judgeFreshness 的注释；连续静默超硬上限才 fail）
   const ageH = (now - Date.parse(newest.ts)) / 3600_000
-  push(
-    'freshness',
-    ageH <= FRESH_HOURS ? 'pass' : 'fail',
-    `最新成功渲染 ${ageH.toFixed(1)} h 前（阈值 ${FRESH_HOURS} h）ts=${newest.ts}`,
-  )
+  const freshness = judgeFreshness({
+    ageH,
+    freshHours: FRESH_HOURS,
+    hardHours: SILENT_HARD_HOURS,
+    newestTs: newest.ts,
+  })
+  push('freshness', freshness.verdict, freshness.detail)
 
   // 观测窗口的起点 = max(窗口起点, 翻转锚点)。
   // 为什么必须从翻转起算：翻转前的行里必然混着两类**历史工件**——账本初始化前的
@@ -304,16 +540,10 @@ function main() {
   const flipAt = firstInject ? Date.parse(firstInject.ts) : null
   const judged = flipAt === null ? [] : rows.filter((r) => Date.parse(r.ts) >= Math.max(windowStart, flipAt))
 
-  // 3. 翻转后失败行
-  const failed = judged.filter((r) => r.ok === false)
-  push('errors', failed.length === 0 ? 'pass' : 'fail', `翻转后 ok:false ${failed.length} 行（判据窗口 ${judged.length} 行）`)
-
-  // 4. 截断（同上：只算翻转后）
-  const truncated = judged.reduce(
-    (acc, r) => acc + (r.truncated?.memory ?? 0) + (r.truncated?.user ?? 0) + (r.truncated?.key ?? 0),
-    0,
-  )
-  push('truncated', truncated === 0 ? 'pass' : 'fail', `翻转后被整条丢弃 ${truncated} 条（>0 说明体积超标，先调 maxChars 或降 summary-chars）`)
+  // 3./4. 翻转后失败行与整条截断（锚点未确立 ⇒ na，不拿空窗口冒充通过）
+  const flipChecks = judgeFlipChecks({ rows, flipAt, windowStart })
+  push('errors', flipChecks.errors.state, flipChecks.errors.detail)
+  push('truncated', flipChecks.truncated.state, flipChecks.truncated.detail)
 
   // 5. 三轨字符区间（全局轨逐行判；key 轨只判 primary scope —— 见 GLOBAL_BANDS 的注释）
   const bands = judgeBands({ rows: judged, primaryCwd: arg('primary-cwd', DEFAULT_PRIMARY_CWD) })
@@ -356,16 +586,39 @@ function main() {
   // 8. 注入路径真的走过
   push('inject-path', newest.mode === 'inject' ? 'pass' : 'fail', `最新行 mode=${newest.mode}（应为 inject；shadow=只渲染不注入）`)
 
+  // 9. 活体探针：没有流量时，这是"注入面还活着"的**正面证据**（不写台账）。
+  if (!PROBE_ENABLED) {
+    push('path-probe', 'na', '判不了：本次带 --no-probe（离线/沙箱模式），路径未验证')
+  } else {
+    let probeConfig = null
+    try {
+      // 按**线上那套配置**探（含 snapshotCommand 的 --summary-chars 与预算），
+      // 否则测到的是"默认配置的渲染"，与真实注入不是同一条路径。
+      probeConfig = resolveConfig(config.raw)
+    } catch (error) {
+      push('path-probe', 'fail', `线上配置不可解析：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (probeConfig !== null) {
+      const probe = probeRenderPath({ config: probeConfig, timeoutMs: PROBE_TIMEOUT_MS })
+      push('path-probe', probe.verdict, probe.detail)
+    }
+  }
+
   const failures = checks.filter((c) => c.state === 'fail')
+  const unjudged = checks.filter((c) => c.state === 'na')
   const payload = {
     ok: failures.length === 0,
     verdict: failures.length === 0 ? 'pass' : 'fail',
     checkedAt: new Date().toISOString(),
     windowHours: WINDOW_HOURS,
+    freshHours: FRESH_HOURS,
+    silentHardHours: SILENT_HARD_HOURS,
     newestRender: { ts: newest.ts, mode: newest.mode, chars: newest.chars, entries: newest.entries },
     rows: { total: rows.length, inWindow: inWindow.length, ok: okRows.length },
     checks,
     failures: failures.map((c) => `${c.name}: ${c.detail}`),
+    // na 单独列出：na 不是通过，但也不是失败（消费方据此判「判不了」与「坏」）。
+    unjudgeable: unjudged.map((c) => `${c.name}: ${c.detail}`),
   }
   emit(payload)
   process.exit(failures.length === 0 ? 0 : 1)

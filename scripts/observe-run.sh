@@ -43,10 +43,13 @@ row = {
     "failures": data.get("failures") or [],
     "newestRender": data.get("newestRender"),
     "checks": data.get("checks") or [],
+    # na（判不了）单独留痕：空窗 ⇒ freshness=na 是正常态，趋势分析要能把
+    # 「没人用」与「坏了」分开，而不是只看到 rc=0。
+    "unjudgeable": data.get("unjudgeable") or [],
 }
 with open(out, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-print("verdict=%s rc=%d failures=%s" % (row["verdict"], rc, "; ".join(row["failures"]) or "-"))
+print("verdict=%s rc=%d failures=%s na=%d" % (row["verdict"], rc, "; ".join(row["failures"]) or "-", len(row["unjudgeable"])))
 PY
 
 if [ "$RC" -ne 0 ]; then
