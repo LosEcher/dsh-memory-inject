@@ -126,8 +126,12 @@ test('标题必须描述下面真有什么：有正文才用 full 标题，无�
   // 现行契约：正文永不随 payload 旅行（los-memory「正文不返回，走 expand」），
   // 所以真实数据永远走摘要标题——标题若说「全文在此」，模型就不会 expand 了。
   const real = render(fixture('snapshot-normal.json'))
-  assert.ok(real.text.includes('## 长期记忆（摘要模式：用 memory action=expand+target=memory+id 加载某条全文）'))
-  assert.ok(real.text.includes('## 用户档案（摘要模式：用 memory action=expand+target=user+id 加载全文）'), 'user 轨即使 mode=full 也必须是摘要标题')
+  assert.ok(real.text.includes('## 长期记忆（摘要模式：条目以 `[unit_…]` 账本 id 标注'))
+  assert.ok(real.text.includes('## 用户档案（摘要模式：取正文用 `mem expand --id'), 'user 轨即使 mode=full 也必须是摘要标题')
+  // 2026-11-16：取正文的可达路径必须点名 `mem expand`——在册的 `memory` 工具只认
+  // markdown 里的 `[id:8hex]`，解析不了注入给出的 `unit_<12hex>` 账本 id（判据
+  // `expand_path`，见 los-memory/docs/design/evolve-replacement-plan.md §7.4）。
+  assert.ok(real.text.includes('mem expand --id'), '读取说明必须给出可执行的取正文命令')
   assert.ok(real.text.includes('摘要模式，当前分支：main'), 'key 轨同样')
   assert.deepEqual(real.meta.bodiesInjected, { memory: 0, user: 0, key: 0 }, '零正文注入 = 与契约一致')
 
