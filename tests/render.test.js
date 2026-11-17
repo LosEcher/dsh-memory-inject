@@ -19,12 +19,22 @@ import { fixture } from './helpers.js'
 const CWD = '/Users/echerlos/syncfolder/project/dsfolder'
 
 /** Render helper with defaults matching the host call. */
-function render(snapshot, { config = {}, sessionId = 'sess-1', cwd = CWD, origin = null } = {}) {
-  return renderSnapshotBody({ config: resolveConfig(config), snapshot, sessionId, cwd, origin })
+function render(snapshot, { config = {}, sessionId = 'sess-1', cwd = CWD, origin = null, reviewState = null } = {}) {
+  return renderSnapshotBody({ config: resolveConfig(config), snapshot, sessionId, cwd, origin, reviewState })
 }
 
-test('① 六段齐全且顺序正确（会话 → 长期记忆 → 用户档案 → 关键记忆 → 纪律 → 审查占位）', () => {
-  const { text, meta } = render(fixture('snapshot-normal.json'), { config: { reviewReminder: true } })
+/** A review-state payload the daily lifecycle job would write when a review is due. */
+const DUE_STATE = {
+  generatedAt: '2026-11-18T00:00:00Z',
+  lastReviewedAt: '2026-10-19T00:00:00Z',
+  dueAt: '2026-11-18T00:00:00Z',
+  due: true,
+  findings: { sameSlotMultiActive: 1, supersedesEdgeUnresolved: 0, deprecated: 9 },
+  reviewIntervalDays: 30,
+}
+
+test('① 六段齐全且顺序正确（会话 → 长期记忆 → 用户档案 → 关键记忆 → 纪律 → 审查）', () => {
+  const { text, meta } = render(fixture('snapshot-normal.json'), { config: { reviewReminder: true }, reviewState: DUE_STATE })
   assert.deepEqual(meta.segments, ['session', 'memory', 'user', 'key', 'discipline', 'review'])
   assert.deepEqual(meta.segments, SEGMENT_ORDER.filter((name) => meta.segments.includes(name)))
   const anchors = [
@@ -33,7 +43,7 @@ test('① 六段齐全且顺序正确（会话 → 长期记忆 → 用户档案
     '## 用户档案',
     '## 本项目关键记忆',
     '## 记忆（memory 工具',
-    '- 审查：本回合不做到期判定',
+    '- ⚠️ 记忆审查到期',
   ]
   const positions = anchors.map((anchor) => text.indexOf(anchor))
   positions.forEach((position, index) => assert.ok(position >= 0, `缺少段：${anchors[index]}`))
@@ -182,14 +192,25 @@ test('subagent 会话 ⇒ 收尾用简版文案（不向用户交付的长版职
   assert.equal(text.includes(TEXT.turnEnd), false)
 })
 
-test('⑥ 审查段占位：开关开只出现"不做到期判定"的占位，绝不声称已到期；开关关完全不出现', () => {
-  const on = render(fixture('snapshot-normal.json'), { config: { reviewReminder: true } })
-  assert.ok(on.text.includes('本回合不做到期判定'))
-  assert.equal(on.text.includes('已到期'), false, 'P2 不得伪造到期判定（那是第二套计数器）')
-  assert.equal(on.meta.reviewReminder, 'placeholder-only')
+test('⑥ 审查段由台账驱动：只在 due=true 时出现，缺台账/未到期一律不出现（不假装到期）', () => {
+  const due = render(fixture('snapshot-normal.json'), { config: { reviewReminder: true }, reviewState: DUE_STATE })
+  assert.ok(due.text.includes('记忆审查到期'), due.text.slice(0, 200))
+  assert.ok(due.text.includes('天前'), 'ago 用词，不渲染裸时间戳')
+  assert.equal(due.meta.reviewReminder, 'due')
 
-  const off = render(fixture('snapshot-normal.json'))
-  assert.equal(off.text.includes('审查：本回合不做到期判定'), false)
+  const notDue = render(fixture('snapshot-normal.json'), {
+    config: { reviewReminder: true },
+    reviewState: { ...DUE_STATE, due: false },
+  })
+  assert.equal(notDue.text.includes('记忆审查到期'), false, '未到期不得渲染提醒')
+  assert.equal(notDue.meta.reviewReminder, 'not-due')
+
+  const noState = render(fixture('snapshot-normal.json'), { config: { reviewReminder: true } })
+  assert.equal(noState.text.includes('记忆审查到期'), false, '缺台账 ⇒ 不渲染（三态，不是"没到期"）')
+  assert.equal(noState.meta.reviewReminder, 'no-state')
+
+  const off = render(fixture('snapshot-normal.json'), { reviewState: DUE_STATE })
+  assert.equal(off.text.includes('记忆审查到期'), false)
   assert.equal(off.meta.reviewReminder, 'off')
 })
 
