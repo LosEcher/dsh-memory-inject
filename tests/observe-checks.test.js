@@ -8,7 +8,13 @@
  *                翻转后的 ok:false / 整条截断**必须**判 fail；
  *   · probe：工具缺失 ⇒ na（判不了），契约/渲染坏 ⇒ fail（真问题）。
  *
- * 另有两条端到端夹具（真跑 `observe.mjs` 子进程，DSH_HOME 指向临时目录）：
+ * errors 拆 hard / transient（2026-11-18 用户拍板）后新增的钉法：
+ *   · 单发 timeout 且 >6h 未复发 ⇒ **na**（D+4 那次 11 条红的回归用例）；
+ *   · 单发 timeout 但发生在 ≤6h 内 ⇒ fail（可能仍在持续）；
+ *   · 窗口内 ≥2 条 timeout ⇒ fail（不是单发事故）；
+ *   · 任何非 timeout 的 ok:false（exit/契约/渲染抛错/无 error）⇒ errors-hard **必须** fail。
+ *
+ * 另有端到端夹具（真跑 `observe.mjs` 子进程，DSH_HOME 指向临时目录）：
  *   · 16.3h 空窗 ⇒ rc=0 且 freshness=na（旧实现这里 rc=1，每晚两条假 red）；
  *   · 空窗 + 一条翻转后 ok:false ⇒ rc=1（真红没有被一起治死）。
  */
@@ -64,6 +70,7 @@ const row = (ts, extra = {}) => ({ ts, ok: true, mode: 'inject', truncated: { me
 test('flipChecks 负向控制：锚点未确立 ⇒ errors/truncated 都是 na（空窗口不得冒充 pass）', () => {
   const result = judgeFlipChecks({ rows: [row('2026-11-14T01:00:00Z')], flipAt: null, windowStart: 0 })
   assert.equal(result.errors.state, 'na', result.errors.detail)
+  assert.equal(result.errorsTransient.state, 'na', result.errorsTransient.detail)
   assert.equal(result.truncated.state, 'na', result.truncated.detail)
   assert.match(result.errors.detail, /翻转锚点未确立/)
 })
@@ -92,7 +99,8 @@ test('flipChecks 负向控制：翻转后的 ok:false ⇒ fail', () => {
     windowStart: 0,
   })
   assert.equal(result.errors.state, 'fail', result.errors.detail)
-  assert.match(result.errors.detail, /ok:false 1 行/)
+  assert.match(result.errors.detail, /不可恢复失败 1 行/)
+  assert.equal(result.errorsTransient.state, 'pass', 'exit:2 不是瞬时失败')
 })
 
 test('flipChecks 负向控制：翻转后的整条截断 ⇒ fail', () => {
@@ -104,6 +112,71 @@ test('flipChecks 负向控制：翻转后的整条截断 ⇒ fail', () => {
   })
   assert.equal(result.truncated.state, 'fail', result.truncated.detail)
   assert.match(result.truncated.detail, /丢弃 3 条/)
+})
+
+// ── errors 分层（hard vs transient）：2026-11-18 用户拍板 ────────────────────
+
+const FLIP = Date.parse('2026-11-14T02:15:21.082Z')
+const NOW = Date.parse('2026-11-17T08:00:00Z')
+const timeoutRow = (ts) => row(ts, { ok: false, error: 'timeout' })
+
+test('transient 回归：单发 timeout 且已 >6h 未复发 ⇒ na（不得再抬成 11 条连续红灯）', () => {
+  const result = judgeFlipChecks({
+    rows: [row('2026-11-16T00:00:00Z'), timeoutRow('2026-11-17T01:01:30Z')],
+    flipAt: FLIP,
+    windowStart: NOW - 24 * 3600_000,
+    now: NOW, // 距 timeout 6.98h
+  })
+  assert.equal(result.errorsTransient.state, 'na', result.errorsTransient.detail)
+  assert.match(result.errorsTransient.detail, /单发事故/)
+  assert.equal(result.errors.state, 'pass', 'timeout 不得算进 hard')
+})
+
+test('transient 负向控制：单发 timeout 但发生在 ≤6h 内 ⇒ fail（可能仍在持续）', () => {
+  const result = judgeFlipChecks({
+    rows: [row('2026-11-16T00:00:00Z'), timeoutRow('2026-11-17T04:00:00Z')],
+    flipAt: FLIP,
+    windowStart: NOW - 24 * 3600_000,
+    now: NOW, // 距 timeout 4h
+  })
+  assert.equal(result.errorsTransient.state, 'fail', result.errorsTransient.detail)
+  assert.match(result.errorsTransient.detail, /可能仍在持续/)
+})
+
+test('transient 负向控制：窗口内 2 条 timeout ⇒ fail（不是单发事故）', () => {
+  const result = judgeFlipChecks({
+    rows: [timeoutRow('2026-11-17T01:00:00Z'), timeoutRow('2026-11-17T02:00:00Z')],
+    flipAt: FLIP,
+    windowStart: NOW - 24 * 3600_000,
+    now: NOW,
+  })
+  assert.equal(result.errorsTransient.state, 'fail', result.errorsTransient.detail)
+  assert.match(result.errorsTransient.detail, /不是单发事故/)
+})
+
+test('hard 负向控制：没有 error 字段的 ok:false 也算不可恢复 ⇒ fail', () => {
+  const result = judgeFlipChecks({
+    rows: [{ ts: '2026-11-17T01:00:00Z', ok: false, mode: 'inject', truncated: {} }],
+    flipAt: FLIP,
+    windowStart: NOW - 24 * 3600_000,
+    now: NOW,
+  })
+  assert.equal(result.errors.state, 'fail', result.errors.detail)
+  assert.match(result.errors.detail, /不可恢复失败 1 行/)
+})
+
+test('hard 与 transient 互不掩盖：一条 exit:2 + 一条旧 timeout ⇒ hard fail 且 transient na', () => {
+  const result = judgeFlipChecks({
+    rows: [
+      row('2026-11-17T00:30:00Z', { ok: false, error: 'exit:2' }),
+      timeoutRow('2026-11-17T01:01:30Z'),
+    ],
+    flipAt: FLIP,
+    windowStart: NOW - 24 * 3600_000,
+    now: NOW,
+  })
+  assert.equal(result.errors.state, 'fail', result.errors.detail)
+  assert.equal(result.errorsTransient.state, 'na', result.errorsTransient.detail)
 })
 
 // ── probeRenderPath（注入 run，不碰真实数据源） ──────────────────────────────
@@ -286,7 +359,8 @@ test('端到端：夜间 16.3h 无渲染 ⇒ rc=0 且 freshness=na（让每晚�
   assert.equal(payload?.verdict, 'pass', stdout)
   const freshness = check(payload, 'freshness')
   assert.equal(freshness?.state, 'na', `空窗必须 na，实际：${JSON.stringify(freshness)}`)
-  assert.equal(check(payload, 'errors')?.state, 'pass')
+  assert.equal(check(payload, 'errors-hard')?.state, 'pass')
+  assert.equal(check(payload, 'errors-transient')?.state, 'pass')
   assert.equal(check(payload, 'inject-path')?.state, 'pass')
   // path-probe 被 --no-probe 关掉：必须是 na（而不是 pass），且计入 unjudgeable
   assert.equal(check(payload, 'path-probe')?.state, 'na')
@@ -306,8 +380,8 @@ test('端到端负向控制：空窗 + 翻转后一条 ok:false ⇒ rc=1（真�
   const { status, payload, stdout } = runObserve(home)
   assert.equal(status, 1, stdout)
   assert.equal(payload?.verdict, 'fail', stdout)
-  assert.equal(check(payload, 'errors')?.state, 'fail')
-  assert.match(check(payload, 'errors')?.detail ?? '', /ok:false 1 行/)
+  assert.equal(check(payload, 'errors-hard')?.state, 'fail')
+  assert.match(check(payload, 'errors-hard')?.detail ?? '', /不可恢复失败 1 行/)
 })
 
 test('端到端负向控制：只有 shadow 行（锚点未确立）⇒ errors/truncated 必须 na，且 inject-path fail', (t) => {
@@ -325,6 +399,7 @@ test('端到端负向控制：只有 shadow 行（锚点未确立）⇒ errors/t
   assert.equal(status, 1, stdout)
   assert.equal(check(payload, 'config')?.state, 'fail', 'mode=shadow 必须判 config fail')
   assert.equal(check(payload, 'inject-path')?.state, 'fail')
-  assert.equal(check(payload, 'errors')?.state, 'na', '锚点未确立时不得判 pass（假绿）')
+  assert.equal(check(payload, 'errors-hard')?.state, 'na', '锚点未确立时不得判 pass（假绿）')
+  assert.equal(check(payload, 'errors-transient')?.state, 'na')
   assert.equal(check(payload, 'truncated')?.state, 'na')
 })

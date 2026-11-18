@@ -10,14 +10,18 @@
  *   2. `freshness`  最近一次渲染有多新。**空窗不等于坏**（见下）：≤ fresh-hours 通过；空窗判 **na**
  *                  （仅凭台账无法区分「没有流量」与「仪器坏了」）；连续静默超过
  *                  `--silent-hard-hours`（默认 72h）才判 fail —— 那是观测窗失去证据，不是"路径坏了"
- *   3. `errors`     翻转后是否出现 `ok:false`（锚点未确立 ⇒ **na**，不得拿空窗口冒充通过）
- *   4. `truncated`  翻转后是否发生整条截断（体积超标的第一条证据；锚点未确立 ⇒ na）
- *   5. `bands`      三轨字符是否落在实测区间：memory 28–42k / user 0.25–0.9k **每一行都判**，
+ *   3. `errors-hard` 翻转后**不可恢复**的渲染失败（exit:N / 契约不符 / 渲染抛错 / 无 error 字段的
+ *                  ok:false）：任何一条 ⇒ fail（锚点未确立 ⇒ **na**，不得拿空窗口冒充通过）
+ *   4. `errors-transient` 翻转后可恢复的失败（目前只有 `timeout`）：锚点未确立 ⇒ na；
+ *                  窗口内 ≥2 条 ⇒ fail（不是单发事故）；只有 1 条且已超过
+ *                  `--transient-grace-hours`（默认 6h）未复发 ⇒ **na**（证据留在行里，不进告警）
+ *   5. `truncated`  翻转后是否发生整条截断（体积超标的第一条证据；锚点未确立 ⇒ na）
+ *   6. `bands`      三轨字符是否落在实测区间：memory 28–42k / user 0.25–0.9k **每一行都判**，
  *                  key 38–56k **只对 primary scope 判**（key 按项目注入，别的项目是另一把尺子）
- *   6. `evolve-off` 观测期内 evolve 不应再产出注入行（否则等于双写两份记忆）
- *   7. `currency`   账本应被小时级导入追平（源条目数 vs 账本 active units，逐轨）
- *   8. `inject-path` 最新行 `mode` 必须是 `inject`（`shadow` 说明翻转没生效）
- *   9. `path-probe` **活体探针**：当场跑一次真实 `snapshotCommand` + 渲染（**不写台账**），证明
+ *   7. `evolve-off` 观测期内 evolve 不应再产出注入行（否则等于双写两份记忆）
+ *   8. `currency`   账本应被小时级导入追平（源条目数 vs 账本 active units，逐轨）
+ *   9. `inject-path` 最新行 `mode` 必须是 `inject`（`shadow` 说明翻转没生效）
+ *  10. `path-probe` **活体探针**：当场跑一次真实 `snapshotCommand` + 渲染（**不写台账**），证明
  *                  「数据源 → 契约 → 渲染」此刻仍然通。它是 freshness 空窗的补位判据：没有流量时，
  *                  只有它能为"注入面还活着"提供正面证据。工具缺失 ⇒ na（判不了）、契约/渲染坏 ⇒ fail。
  *
@@ -27,12 +31,19 @@
  *   （12h 硬阈值）每晚稳定给 2 条假 red。假 red 的代价是真 red 没人看。所以「无渲染」必须落到 na，
  *   由 path-probe 回答"路径还通吗"、由下一次真实渲染回答"注入真的发生了吗"。
  *
+ * 为什么 errors 要拆成 hard / transient（2026-11-17→18 实测，观测窗 D+4/D+5）：
+ *   一次 3s 预算的瞬时 `timeout`（宿主同分钟两个 scheduler 作业迟到补跑 + MCP 重连风暴顶超）
+ *   让 2h 作业**连续 11 次** rc=1，而每次其余判据全绿、failures 都是同一行；那条行一滑出 24h 窗口
+ *   就立刻转绿。即「单发瞬时事件 → 11 条红记录 + 最多 11 次小时级飞书推送」。判据的**证据粒度**
+ *   应当保持（每行都留在台账），但**告警级别**要按"是否仍在持续"分层：单发且 >6h 未复发 ⇒ na。
+ *
  * 退出码：0 = 全部通过（na 不是失败）；1 = 有真实失败；2 = 判不了（输入缺失/解析失败）。
  *
  * 用法：
  *   node scripts/observe.mjs                 # 人看
  *   node scripts/observe.mjs --json          # 机读（定时作业用）
- *   node scripts/observe.mjs --window-hours 24 --fresh-hours 12 --silent-hard-hours 72
+ *   node scripts/observe.mjs --window-hours 24 --fresh-hours 12 --silent-hard-hours 72 \
+ *                            --transient-grace-hours 6
  *   node scripts/observe.mjs --no-probe      # 跳活体探针（离线/沙箱用）
  */
 import { readFileSync, existsSync, readdirSync, realpathSync } from 'node:fs'
@@ -192,34 +203,89 @@ export function judgeFreshness({ ageH, freshHours = 12, hardHours = 72, newestTs
   }
 }
 
+/** 单发瞬时失败的降级窗口：窗口内只有 1 次 timeout 且已超过这么久未复发 ⇒ na（不告警）。 */
+export const TRANSIENT_GRACE_HOURS = 6
+
+/** 可恢复（瞬时）失败的错误码；其余一律算不可恢复。 */
+const TRANSIENT_ERRORS = new Set(['timeout'])
+
 /**
- * 翻转后的 errors / truncated（纯函数，三态）。
+ * 翻转后的失败 / 截断判定（纯函数，三态），**按失败是否可忽略分层**。
  *
  * ⚠️ 锚点未确立时**必须 na**。旧实现里 `judged` 退化成空数组，于是"0 行失败/0 条截断"
  * 被当成 pass —— 那是空集上的通过，属本仓反复记的假绿形态（没有证据 ≠ 证据表明没问题）。
  *
- * @param {{rows?: object[], flipAt?: number|null, windowStart?: number}} input
+ * 分层规则（2026-11-18 用户拍板，依据 D+4/D+5 的 11 条红-1 个事件实测）：
+ *   · `errors-hard`      任何不可恢复失败（exit:N / 契约 / 渲染抛错 / 没 error 字段）⇒ fail
+ *   · `errors-transient` 只有 timeout：0 ⇒ pass；≥2 ⇒ fail（不是单发事故）；
+ *                        1 条且距今 ≤ grace ⇒ fail（可能仍在持续）；
+ *                        1 条且距今 > grace ⇒ **na**（证据保留，降级为不告警）
+ * 证据不丢：所有行仍在 `renders-*.jsonl` 与台账的 checks 详情里，只是不再把单发瞬时
+ * 抬成 24h 连续红灯。
+ *
+ * @param {{rows?: object[], flipAt?: number|null, windowStart?: number, now?: number, transientGraceHours?: number}} input
  *   rows = 渲染台账全部行；flipAt = 第一条 `mode=inject && ok!==false` 的 ts（毫秒）。
- * @returns {{errors: {state: string, detail: string}, truncated: {state: string, detail: string}}}
+ * @returns {{errors: {state: string, detail: string}, errorsTransient: {state: string, detail: string}, truncated: {state: string, detail: string}}}
  */
-export function judgeFlipChecks({ rows, flipAt, windowStart = 0 } = {}) {
+export function judgeFlipChecks({
+  rows,
+  flipAt,
+  windowStart = 0,
+  now = Date.now(),
+  transientGraceHours = TRANSIENT_GRACE_HOURS,
+} = {}) {
   const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r.ts === 'string') : []
   if (!Number.isFinite(flipAt)) {
     const detail = '判不了：台账里还没有 mode=inject 的成功渲染行（翻转锚点未确立）'
-    return { errors: { state: 'na', detail }, truncated: { state: 'na', detail } }
+    return {
+      errors: { state: 'na', detail },
+      errorsTransient: { state: 'na', detail },
+      truncated: { state: 'na', detail },
+    }
   }
   const from = Math.max(Number.isFinite(windowStart) ? windowStart : 0, flipAt)
   const judged = list.filter((r) => Date.parse(r.ts) >= from)
   const failed = judged.filter((r) => r.ok === false)
+  const isTransient = (row) => TRANSIENT_ERRORS.has(String(row.error ?? ''))
+  const hard = failed.filter((row) => !isTransient(row))
+  const transient = failed.filter(isTransient)
   const truncated = judged.reduce(
     (acc, r) => acc + (r.truncated?.memory ?? 0) + (r.truncated?.user ?? 0) + (r.truncated?.key ?? 0),
     0,
   )
+
+  const kinds = [...new Set(hard.map((row) => String(row.error ?? '(none)')))]
+  const hardDetail =
+    hard.length === 0
+      ? `翻转后不可恢复失败 0 行（判据窗口 ${judged.length} 行）`
+      : `翻转后不可恢复失败 ${hard.length} 行：${kinds.slice(0, 3).join(', ')}（判据窗口 ${judged.length} 行）`
+
+  let transientState = 'pass'
+  let transientDetail = `翻转后瞬时失败 0 行（判据窗口 ${judged.length} 行）`
+  if (transient.length >= 2) {
+    transientState = 'fail'
+    transientDetail =
+      `翻转后瞬时可恢复失败 ${transient.length} 行（timeout）—— 不是单发事故，` +
+      `先查宿主负载与 snapshot 的 timeoutMs 预算（判据窗口 ${judged.length} 行）`
+  } else if (transient.length === 1) {
+    const ageH = (now - Date.parse(transient[0].ts)) / 3600_000
+    const grace = Number.isFinite(transientGraceHours) ? transientGraceHours : TRANSIENT_GRACE_HOURS
+    if (ageH <= grace) {
+      transientState = 'fail'
+      transientDetail =
+        `最近 1 次瞬时可恢复失败（timeout）在 ${ageH.toFixed(1)} h 前 —— 可能仍在持续，` +
+        `超过 ${grace} h 未复发才降级（判据窗口 ${judged.length} 行）`
+    } else {
+      transientState = 'na'
+      transientDetail =
+        `1 次瞬时可恢复失败（timeout）发生在 ${ageH.toFixed(1)} h 前，已超过 ${grace} h 未复发 ⇒ ` +
+        `判不了（单发事故：证据留在该行，不抬成连续红灯）ts=${transient[0].ts}`
+    }
+  }
+
   return {
-    errors: {
-      state: failed.length === 0 ? 'pass' : 'fail',
-      detail: `翻转后 ok:false ${failed.length} 行（判据窗口 ${judged.length} 行）`,
-    },
+    errors: { state: hard.length === 0 ? 'pass' : 'fail', detail: hardDetail },
+    errorsTransient: { state: transientState, detail: transientDetail },
     truncated: {
       state: truncated === 0 ? 'pass' : 'fail',
       detail: `翻转后被整条丢弃 ${truncated} 条（>0 说明体积超标，先调 maxChars 或降 summary-chars）`,
@@ -305,6 +371,7 @@ export function probeRenderPath({
 const WINDOW_HOURS = arg('window-hours', 12)
 const FRESH_HOURS = arg('fresh-hours', 12)
 const SILENT_HARD_HOURS = arg('silent-hard-hours', 72)
+const TRANSIENT_HOURS = arg('transient-grace-hours', TRANSIENT_GRACE_HOURS)
 const PROBE_TIMEOUT_MS = arg('probe-timeout-ms', 0) // 0 = 用线上 timeoutMs
 const PROBE_ENABLED = !process.argv.includes('--no-probe')
 const JSON_OUT = process.argv.includes('--json')
@@ -540,9 +607,10 @@ function main() {
   const flipAt = firstInject ? Date.parse(firstInject.ts) : null
   const judged = flipAt === null ? [] : rows.filter((r) => Date.parse(r.ts) >= Math.max(windowStart, flipAt))
 
-  // 3./4. 翻转后失败行与整条截断（锚点未确立 ⇒ na，不拿空窗口冒充通过）
-  const flipChecks = judgeFlipChecks({ rows, flipAt, windowStart })
-  push('errors', flipChecks.errors.state, flipChecks.errors.detail)
+  // 3.~5. 翻转后失败（按可恢复性分层）与整条截断（锚点未确立 ⇒ na，不拿空窗口冒充通过）
+  const flipChecks = judgeFlipChecks({ rows, flipAt, windowStart, now, transientGraceHours: TRANSIENT_HOURS })
+  push('errors-hard', flipChecks.errors.state, flipChecks.errors.detail)
+  push('errors-transient', flipChecks.errorsTransient.state, flipChecks.errorsTransient.detail)
   push('truncated', flipChecks.truncated.state, flipChecks.truncated.detail)
 
   // 5. 三轨字符区间（全局轨逐行判；key 轨只判 primary scope —— 见 GLOBAL_BANDS 的注释）
@@ -613,6 +681,7 @@ function main() {
     windowHours: WINDOW_HOURS,
     freshHours: FRESH_HOURS,
     silentHardHours: SILENT_HARD_HOURS,
+    transientGraceHours: TRANSIENT_HOURS,
     newestRender: { ts: newest.ts, mode: newest.mode, chars: newest.chars, entries: newest.entries },
     rows: { total: rows.length, inWindow: inWindow.length, ok: okRows.length },
     checks,

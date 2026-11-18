@@ -340,15 +340,17 @@ totals: sessions evolve=326 ours=2 shared=1 … violations=1
 | 作业 | 触发 | 作用 |
 | --- | --- | --- |
 | `com.echerlos.los-memory-import` | 每 1h | `mem import-evolve` 把 `~/.dsh/memories` 的增量灌进账本（幂等，updated 恒 0）。**没有它，注入会静默丢新记忆**：payload 由 `mem snapshot` 从账本渲染 |
-| `com.echerlos.memory-inject-observe` | 每 2h | `scripts/observe-run.sh` → `observe.mjs` **9 项判据**，落账 `~/.dsh/memory-inject/observe-YYYY-MM.jsonl`，失败按小时幂等推飞书 |
+| `com.echerlos.memory-inject-observe` | 每 2h | `scripts/observe-run.sh` → `observe.mjs` **10 项判据**，落账 `~/.dsh/memory-inject/observe-YYYY-MM.jsonl`，`fail` 按小时幂等推飞书（`na` 不推） |
 
 `observe.mjs` 的判据（**三态：pass / fail / na，na 不是失败也不是通过**）：config（翻转真在配置上）/
-freshness（最新渲染有多新，见下）/ errors（翻转后 ok:false=0）/ truncated（翻转后截断=0）/
+freshness（最新渲染有多新，见下）/ **errors-hard**（不可恢复失败：exit/契约/渲染抛错）/
+**errors-transient**（可恢复失败：目前只有 timeout，按"是否仍在持续"分层，见下）/ truncated（翻转后截断=0）/
 bands（三轨字符区间）/ evolve-off（翻转后 evolve 不再产出注入行）/ currency（源条目 vs 账本 active units，
 容差 150）/ inject-path（最新行 mode=inject）/ **path-probe（活体探针）**。
 **观测窗口起点取"第一条 mode=inject 渲染行"**，不是 fixed 时间窗——翻转前的 `exit:2` 与一次 1,553 条整条
-截断都是配置过渡期的历史工件，拿它们判"现在坏了"就是拿考古结论当体检报告。锚点未确立时 `errors` /
-`truncated` 一律 **na**（旧实现在空窗口上判 pass，是"没有证据 ≠ 证据表明没问题"的假绿）。
+截断都是配置过渡期的历史工件，拿它们判"现在坏了"就是拿考古结论当体检报告。锚点未确立时
+`errors-hard` / `errors-transient` / `truncated` 一律 **na**（旧实现在空窗口上判 pass，是"没有证据 ≠
+证据表明没问题"的假绿）。
 
 **判据的两次修正（2026-11-15，观测窗 D+1 实测）**
 
@@ -361,10 +363,18 @@ bands（三轨字符区间）/ evolve-off（翻转后 evolve 不再产出注入�
 于是用 160 字摘要跑出「key 轨截断 206 条」，而线上（`--summary-chars 80`）同一时刻是 0 截断——**仪器测了
 用户走不到的路径**，正是本仓反复记的形态。
 
+**判据的第三次修正（2026-11-18，观测窗 D+4→D+5 实测）：`errors` 拆成 hard / transient**
+
+| 判据 | 旧口径 | 问题（实测） | 新口径 |
+| --- | --- | --- | --- |
+| `errors-hard` | — | 旧 `errors` 把两类失败混在一起 | 任何**不可恢复**失败（`exit:N` / 契约不符 / 渲染抛错 / `ok:false` 无 `error`）⇒ **fail**；每一行都算，>0 即红 |
+| `errors-transient` | 与 hard 合并 ⇒ 任何 `ok:false` 都 fail | 一次 3s 预算的瞬时 `timeout`（宿主同分钟两个 scheduler 作业迟到 25–30 分钟补跑 + `los_memory_shadow` MCP 重连风暴把 200ms 的 `mem snapshot` 顶过 3s）让 2h 作业**连续 11 次** rc=1：11 条红记录 + 最多 11 次小时级飞书推送，而每次其余 8 项全绿、failures 都是同一行 —— 那行一滑出 24h 窗口就立刻转绿 | `timeout` 单独成项：**0 条 ⇒ pass；≥2 条 ⇒ fail**（不是单发事故，查宿主负载与 `timeoutMs` 预算）；**只有 1 条且已 >`--transient-grace-hours`（默认 6h）未复发 ⇒ na**（证据留在该行，不抬成连续红灯）；1 条但在 6h 内 ⇒ fail（可能仍在持续） |
+
 **判读口径（给人与定时提醒）**：`na` 不触发告警、不触发回滚；**连续多次 na 也不是"注入路径失效"**——
-它是"这段时间没人用 web 宿主"。要判断注入坏了，看三样：`config`（mode 被改回 shadow）、`inject-path`
-（最新行不是 inject）、`path-probe`（fail）。真要有流量却没渲染，下一次真实会话会自己把 `freshness`
-带回 pass 或把 `path-probe` 打红。
+它是"这段时间没人用 web 宿主"。要判断注入坏了，看四样：`config`（mode 被改回 shadow）、`inject-path`
+（最新行不是 inject）、`path-probe`（fail）、`errors-hard`（fail）。`errors-transient` 的单发 na **不是**
+"注入坏了"，它只在 6h 内复发或累计 ≥2 条时才需要人看。真要有流量却没渲染，下一次真实会话会自己把
+`freshness` 带回 pass 或把 `path-probe` 打红。
 
 **待裁决冲突也进注入面（2026-11-14）**：`mem snapshot` 的 `conflicts{open,ids}` 非空时，纪律段多一行
 「有 N 条待裁决冲突（conflict-x）：用 `mem conflicts` 看双方、`mem resolve <id> --action …` 裁决」。
