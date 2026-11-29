@@ -403,3 +403,18 @@ test('端到端负向控制：只有 shadow 行（锚点未确立）⇒ errors/t
   assert.equal(check(payload, 'errors-transient')?.state, 'na')
   assert.equal(check(payload, 'truncated')?.state, 'na')
 })
+
+test('P5 卸载后：evolve 段不存在 ⇒ config 必须 pass（不再要求 injectMemory=false）', (t) => {
+  const home = fixtureHome({
+    rows: [injectRow(new Date(Date.now() - 2 * 3600_000).toISOString(), { mode: 'inject' })],
+    evolveRows: [],
+    profileTag: 'inject',
+  })
+  t.after(() => dropDir(home.home))
+  const profile = join(home.home, '.dsh', 'profiles', 'web', 'cordis.patch.yml')
+  // 2026-11-29 P5 卸载后的真实形状：只有 inject 段，evolve 整行已删。
+  writeFileSync(profile, '- id: dsh-memory-inject\n  config:\n    mode: inject\n')
+  const { payload, stdout } = runObserve(home)
+  assert.equal(check(payload, 'config')?.state, 'pass', stdout)
+  assert.match(check(payload, 'config')?.detail ?? '', /已卸载|不存在|无该段/)
+})

@@ -428,7 +428,7 @@ function readRecentJsonl(dir, prefix) {
  * YAML 只支持这里出现的子集：`key: scalar`、单双引号标量、`#` 注释行不参与匹配。
  * 未知键仍交给 `resolveConfig` fail-closed 点名。
  *
- * @returns {{mode: string|null, evolveInjectionOff: boolean, evolveHasKey: boolean, raw: object}|null}
+ * @returns {{mode: string|null, evolvePresent: boolean, evolveInjectionOff: boolean, evolveHasKey: boolean, raw: object}|null}
  */
 function readConfig() {
   if (!existsSync(PROFILE)) return null
@@ -486,11 +486,18 @@ function readConfig() {
     if (value !== undefined) raw[key] = value
   }
 
-  const evolveBlock = block('dsh-memory-evolve') ?? ''
-  const evolvInjection = /^\s*injectMemory:\s*false\s*$/m.test(evolveBlock)
-  const evolveHasKey = /^\s*injectMemory:/m.test(evolveBlock)
+  // After the 2026-11-29 P5 uninstall the evolve row is gone entirely. Absence is
+  // the *desired* state (no second injector can exist); requiring an
+  // `injectMemory: false` key that can no longer be present made this check red
+  // forever.
+  const evolveBlock = block('dsh-memory-evolve')
+  const evolvePresent = evolveBlock !== null
+  const evolveText = evolveBlock ?? ''
+  const evolvInjection = /^\s*injectMemory:\s*false\s*$/m.test(evolveText)
+  const evolveHasKey = /^\s*injectMemory:/m.test(evolveText)
   return {
     mode: mode ?? null,
+    evolvePresent,
     evolveInjectionOff: evolveHasKey && evolvInjection,
     evolveHasKey,
     raw,
@@ -579,13 +586,20 @@ function main() {
   if (newest === null) return unjudgeable('没有任何成功的渲染行')
 
   // 1. 配置翻转
-  if (config.mode === 'inject' && config.evolveInjectionOff) {
-    push('config', 'pass', `inject.mode=inject；evolve.injectMemory=false`)
+  const evolveOff = config.evolvePresent === false || config.evolveInjectionOff
+  if (config.mode === 'inject' && evolveOff) {
+    push(
+      'config',
+      'pass',
+      config.evolvePresent === false
+        ? `inject.mode=inject；evolve 已卸载（无该段，不可能双注入）`
+        : `inject.mode=inject；evolve.injectMemory=false`,
+    )
   } else {
     push(
       'config',
       'fail',
-      `翻转未生效：inject.mode=${config.mode ?? '未设置'}；evolve.injectMemory=${config.evolveHasKey ? (config.evolveInjectionOff ? 'false' : 'true/其它') : '未设置'}`,
+      `翻转未生效：inject.mode=${config.mode ?? '未设置'}；evolve.injectMemory=${config.evolvePresent === false ? 'evolve 段缺失' : (config.evolveHasKey ? (config.evolveInjectionOff ? 'false' : 'true/其它') : '未设置')}`,
     )
   }
 
