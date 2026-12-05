@@ -72,6 +72,9 @@ test('shadow：assemble 事件 → 原样返回 assembly + 写一行台账（不
   assert.equal(row.ok, true)
   assert.equal(row.error, null)
   assert.deepEqual(row.entries, { memory: 3, user: 2, key: 3 })
+  // 2026-12-05: the row must name the budget that shaped it (observe's bands
+  // are keyed by maxEntries); defaults are 400 / 90000.
+  assert.deepEqual(row.budget, { maxEntries: 400, maxChars: 90_000 })
   assert.equal(row.cwd, '/Users/echerlos/syncfolder/project/dsfolder')
   assert.equal(row.branch, 'main')
   assert.match(row.renderHash, /^[0-9a-f]{12}$/)

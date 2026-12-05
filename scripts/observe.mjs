@@ -16,8 +16,9 @@
  *                  窗口内 ≥2 条 ⇒ fail（不是单发事故）；只有 1 条且已超过
  *                  `--transient-grace-hours`（默认 6h）未复发 ⇒ **na**（证据留在行里，不进告警）
  *   5. `truncated`  翻转后是否发生整条截断（体积超标的第一条证据；锚点未确立 ⇒ na）
- *   6. `bands`      三轨字符是否落在实测区间：memory 28–42k / user 0.25–0.9k **每一行都判**，
- *                  key 38–56k **只对 primary scope 判**（key 按项目注入，别的项目是另一把尺子）
+ *   6. `bands`      三轨字符是否落在**该渲染预算**的实测区间（2026-12-05：按 `maxEntries` 分表，
+ *                  600 与 150 各一把尺子；无 budget 标签的旧行 ⇒ **na**，没标定的预算 ⇒ **fail**）：
+ *                  memory/user 判最新行，key 只对 primary scope 判（key 按项目注入）
  *   7. `evolve-off` 观测期内 evolve 不应再产出注入行（否则等于双写两份记忆）
  *   8. `currency`   账本应被小时级导入追平（源条目数 vs 账本 active units，逐轨）
  *   9. `inject-path` 最新行 `mode` 必须是 `inject`（`shadow` 说明翻转没生效）
@@ -68,22 +69,30 @@ const PROFILE = join(DSH, 'profiles', 'web', 'cordis.patch.yml')
 const LEDGER = process.env.LOS_MEMORY_DB || join(HOME, '.local', 'share', 'los-memory', 'service.sqlite3')
 
 /**
- * 实测区间（2026-11-14 基线，配置稳定后）：memory 34,696 / key 45,685 / user 468。
+ * 三轨字符区间按**渲染预算**标定（2026-12-05 修正）。
+ *
+ * ⚠️ **为什么不再是一把尺子**：desktop profile 自 2026-12-01 起 `maxEntries: 150`，
+ * 与 web 的 `600` 共用同一份 renders-*.jsonl。31,620（150）与 84,411（600）都是
+ * **有意配置**的形状；拿 web 的 28–42k 去量 150 的行，观测器从 12-01 起连续 20 次
+ * rc=1 —— 又一次"仪表把调参报成故障"（同族见 README 的 freshness / path-probe 两次修正）。
+ *
+ * 键取 `maxEntries` 而不是 profile 名：它才是决定体积的旋钮，行里也只需要它就能选对尺子。
+ * **没有 budget 标签的旧行不猜**：当前形态判不了 ⇒ na（不是 pass，也不是 fail）。
+ * **出现没标定的 budget ⇒ fail**：没人标定过的预算不得静默通过。
  *
  * ⚠️ **key 轨的区间只属于一个 scope**（2026-11-14 实测踩到）：key 是**按项目**注入的，
  * 同一个宿主上 cantool 会话的 key 轨只有 3,374 字符（32 条），dsfolder 会话是 45,788。
  * 拿"最新一行"无条件套 dsfolder 的区间，会把别的项目的正常注入判成 FAIL（假红）——
- * 而假红的代价是真红没人看。所以拆成两层：**全局轨（memory/user）每一行都该在区间内**
- * （它们不随项目变），**key 轨只对 primary scope 判**，其他 scope 的尺寸只作信息，
- * 不参与判定；primary scope 在窗口里没有行 ⇒ 这一半**判不了（na）**，不冒充通过。
+ * 而假红的代价是真红没人看。所以拆成两层：**全局轨（memory/user）判最新行**，
+ * **key 轨只对 primary scope 判**，其他 scope 的尺寸只作信息，不参与判定；
+ * primary scope 在窗口里没有行（或最新行没有 budget）⇒ 这一半**判不了（na）**。
  */
-export const GLOBAL_BANDS = {
-  memory: [28_000, 42_000],
-  user: [250, 900],
+export const BAND_CALIBRATIONS = {
+  // web / 观测窗基线（2026-11-14）：memory 34,696 / key 45,685 / user 468
+  600: { memory: [28_000, 42_000], user: [250, 900], key: [38_000, 56_000] },
+  // desktop（2026-12-01 调到 150 后实测）：memory 15,188 / key 15,093 / user 674
+  150: { memory: [13_000, 19_000], user: [250, 900], key: [13_000, 19_000] },
 }
-
-/** key 轨区间：只对 primary scope（默认 dsfolder）成立。 */
-export const KEY_BAND = [38_000, 56_000]
 
 /** primary scope：key 轨基线的归属项目。可用 `--primary-cwd` 覆盖。 */
 export const DEFAULT_PRIMARY_CWD = join(HOME, 'syncfolder', 'project', 'dsfolder')
@@ -116,9 +125,11 @@ function arg(name, fallback) {
 /**
  * Judge the three track character bands.
  *
- * Pure function (no IO) so the scope rule can be tested with fixture rows:
- * global tracks are judged on the newest row; the key band is judged on the
- * newest row **of the primary scope** and reported (never failing) elsewhere.
+ * Pure function (no IO) so the budget + scope rules can be tested with fixture
+ * rows: the newest row's `budget.maxEntries` picks the calibration; rows without
+ * a budget label make the current state unjudgeable (na) rather than failing on
+ * a guess. The key band is judged on the newest row **of the primary scope**
+ * (with that row's own budget) and reported elsewhere without failing.
  *
  * @param {{rows: object[], primaryCwd?: string}} input - post-flip ok rows (oldest first).
  * @returns {{verdict: 'pass'|'fail'|'na', detail: string}}
@@ -126,11 +137,38 @@ function arg(name, fallback) {
 export function judgeBands({ rows, primaryCwd = DEFAULT_PRIMARY_CWD } = {}) {
   const list = Array.isArray(rows) ? rows.filter((r) => r && r.chars) : []
   if (list.length === 0) return { verdict: 'na', detail: '判不了：窗口内没有带 chars 的渲染行' }
+
+  /** The dial that shaped a row; null on pre-upgrade rows (must not be guessed). */
+  const budgetOf = (row) => {
+    const value = row?.budget?.maxEntries
+    return Number.isInteger(value) && value > 0 ? value : null
+  }
   const newest = list[list.length - 1]
+  const newestBudget = budgetOf(newest)
+  const unlabeled = list.filter((row) => budgetOf(row) === null).length
+  const labeled = list.length - unlabeled
+  if (newestBudget === null) {
+    return {
+      verdict: 'na',
+      detail:
+        `判不了：最新渲染行没有 budget 标签（升级前的行，分不清 600/150 两把尺子）` +
+        `；窗口内 ${labeled}/${list.length} 行带标签` +
+        (labeled > 0 ? '，该 profile 的宿主重载后恢复判定' : ''),
+    }
+  }
+  const calibration = BAND_CALIBRATIONS[newestBudget]
+  if (calibration === undefined) {
+    return {
+      verdict: 'fail',
+      detail: `未知 budget.maxEntries=${newestBudget}（已标定：${Object.keys(BAND_CALIBRATIONS).join(' / ')}）；没标定的预算不得静默通过`,
+    }
+  }
+
   const failures = []
-  for (const [track, [lo, hi]] of Object.entries(GLOBAL_BANDS)) {
+  for (const track of ['memory', 'user']) {
+    const [lo, hi] = calibration[track]
     const value = Number(newest.chars?.[track] ?? 0)
-    if (!(value >= lo && value <= hi)) failures.push(`${track}=${value} 不在 [${lo},${hi}]`)
+    if (!(value >= lo && value <= hi)) failures.push(`${track}=${value} 不在 [${lo},${hi}]（budget=${newestBudget}）`)
   }
 
   const sameScope = (row) => {
@@ -146,10 +184,23 @@ export function judgeBands({ rows, primaryCwd = DEFAULT_PRIMARY_CWD } = {}) {
     keyText = 'key 判不了（窗口内没有 primary scope 的渲染行）'
   } else {
     const keyNewest = primaryRows[primaryRows.length - 1]
+    const keyBudget = budgetOf(keyNewest)
     const keyValue = Number(keyNewest.chars?.key ?? 0)
-    const [lo, hi] = KEY_BAND
-    if (!(keyValue >= lo && keyValue <= hi)) failures.push(`key=${keyValue} 不在 [${lo},${hi}]（scope=${keyNewest.cwd}）`)
-    keyText = `key=${keyValue}@primary`
+    if (keyBudget === null) {
+      keyUnjudgeable = true
+      keyText = 'key 判不了（最新 primary scope 行没有 budget 标签）'
+    } else {
+      const keyCalibration = BAND_CALIBRATIONS[keyBudget]
+      if (keyCalibration === undefined) {
+        failures.push(`未知 budget.maxEntries=${keyBudget}（key 轨，scope=${keyNewest.cwd}）`)
+      } else {
+        const [lo, hi] = keyCalibration.key
+        if (!(keyValue >= lo && keyValue <= hi)) {
+          failures.push(`key=${keyValue} 不在 [${lo},${hi}]（budget=${keyBudget}，scope=${keyNewest.cwd}）`)
+        }
+      }
+      keyText = `key=${keyValue}@primary`
+    }
   }
 
   if (failures.length > 0) return { verdict: 'fail', detail: failures.join('；') }
@@ -157,9 +208,10 @@ export function judgeBands({ rows, primaryCwd = DEFAULT_PRIMARY_CWD } = {}) {
     .filter(Boolean)
     .slice(0, 3)
   const otherText = others.length === 0 ? '' : `；其他 scope 的 key 尺寸不参与判定（${others.join(', ')}）`
+  const legacyText = unlabeled === 0 ? '' : `；跳过的无标签旧行 ${unlabeled} 条`
   return {
     verdict: keyUnjudgeable ? 'na' : 'pass',
-    detail: `memory=${newest.chars.memory} user=${newest.chars.user} ${keyText}（总 ${newest.chars.total}）${otherText}`,
+    detail: `budget=${newestBudget} memory=${newest.chars.memory} user=${newest.chars.user} ${keyText}（总 ${newest.chars.total}）${otherText}${legacyText}`,
   }
 }
 
@@ -627,7 +679,7 @@ function main() {
   push('errors-transient', flipChecks.errorsTransient.state, flipChecks.errorsTransient.detail)
   push('truncated', flipChecks.truncated.state, flipChecks.truncated.detail)
 
-  // 5. 三轨字符区间（全局轨逐行判；key 轨只判 primary scope —— 见 GLOBAL_BANDS 的注释）
+  // 5. 三轨字符区间（按行自带的 budget.maxEntries 选尺子；key 轨只判 primary scope）
   const bands = judgeBands({ rows: judged, primaryCwd: arg('primary-cwd', DEFAULT_PRIMARY_CWD) })
   push('bands', bands.verdict, bands.detail)
 
