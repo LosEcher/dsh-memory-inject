@@ -54,16 +54,22 @@ PY
 
 if [ "$RC" -ne 0 ]; then
   MSG="$(python3 - "$TMP" "$RC" <<'PY'
-import json, sys
+import json, sys, os
 tmp, rc = sys.argv[1], sys.argv[2]
+# 文案契约（E_PATH_ABS）：正文不出现本机绝对路径 —— 手机上读的人既看不懂也暴露布局。
+# 明细（含 /Users/...）仍原样留在台账里，这里只改**推给聊天**的那份。
+_home = os.path.expanduser("~")
+def scrub(s):
+    s = str(s)
+    return s.replace(_home, "~") if _home else s
 try:
     d = json.loads(open(tmp, encoding='utf-8', errors='replace').read())
 except Exception as exc:
-    print(f"memory-inject 观测判据判不了（rc={rc}）：{exc}")
+    print(scrub(f"memory-inject 观测判据判不了（rc={rc}）：{exc}"))
     raise SystemExit
 head = "memory-inject 观测判据 %s（rc=%s）" % (d.get("verdict"), rc)
 body = d.get("reason") or "; ".join(d.get("failures") or []) or "见台账"
-print(head + "\n" + body[:800])
+print(scrub(head + "\n" + body[:800]))
 PY
 )"
   KEY="memory-inject-observe-$(date +%Y%m%d%H)"
