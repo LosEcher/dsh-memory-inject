@@ -601,11 +601,20 @@ function countSourceEntries() {
   return out
 }
 
-/** 账本 active units（只读 SQLite；WAL 库用 mode=ro 打开）。 */
+/** 账本 active units（只读查询；busy_timeout + query_only，避免瞬时写锁假红）。 */
 function countLedgerUnits() {
   if (!existsSync(LEDGER)) return null
-  const sql = `select track, count(*) from units where state='active' group by track;`
-  const res = spawnSync('sqlite3', [`file:${LEDGER}?mode=ro`, sql], { encoding: 'utf8' })
+  // 不用 sqlite3 CLI 的 -readonly/-cmd：本机 3.54.0 在 Node spawn 下会把
+  // SQL 误判成文件名。直接传库路径，并用 PRAGMA 同时设锁等待与 query_only。
+  const sql = "PRAGMA busy_timeout=5000; PRAGMA query_only=ON; select track, count(*) from units where state='active' group by track;"
+  const args = [LEDGER, sql]
+  let res = spawnSync('sqlite3', args, { encoding: 'utf8' })
+  // 小时级导入会短暂持有写锁；读侧即使 mode=ro 也会遇到 SQLITE_BUSY。
+  // 5 s busy timeout + 两次重试，避免把一次瞬时锁判成"账本读不到"。
+  for (let attempt = 0; attempt < 2 && res.status !== 0; attempt += 1) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500)
+    res = spawnSync('sqlite3', args, { encoding: 'utf8' })
+  }
   // ⚠️ 空结果是**合法状态**（全新/刚清理的账本 units=0），不是"读不到账本"：
   // 旧写法把 `!res.stdout` 也当失败，于是空账本会被判成 currency fail（假红）。
   // 判"读不到"只看退出码（表缺失/文件损坏都非 0）。
@@ -618,6 +627,7 @@ function countLedgerUnits() {
   }
   return out
 }
+
 
 function main() {
   const checks = []
